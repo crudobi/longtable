@@ -302,6 +302,7 @@ export type RecipeVerificationReason =
   | 'deviceKey-mismatch'
   | 'missing-longtableId'
   | 'signature-invalid'
+  | 'authorDid-mismatch'
   | BindingReason
 
 /**
@@ -309,16 +310,51 @@ export type RecipeVerificationReason =
  * genuinely from its author. The message is written for the UI — it is
  * what the user sees in place of the recipe — and `reason` carries the
  * precise failure for tests/logs. The recipe is never rendered.
+ *
+ * Rel L7: the binding failures get distinct user copy — a transient
+ * outage ('binding-unavailable'), an inconclusive lookup
+ * ('binding-unknown'), and a proven absence ('binding-not-found', the
+ * forgery signal) must not read identically. The envelope mismatch
+ * gets its own copy too. Every message stays a plain short sentence
+ * (under 200 chars, no newlines) so friendlyError passes it through
+ * verbatim.
  */
 export class RecipeVerificationError extends Error {
   reason: RecipeVerificationReason
   constructor(reason: RecipeVerificationReason) {
-    super(
-      `This recipe failed its device-signature check (${reason}) and was ` +
-        `not shown as genuinely from its author.`,
-    )
+    super(verificationMessage(reason))
     this.name = 'RecipeVerificationError'
     this.reason = reason
+  }
+}
+
+function verificationMessage(reason: RecipeVerificationReason): string {
+  switch (reason) {
+    case 'binding-not-found':
+      return (
+        'No device binding was found for this recipe\'s author on their ' +
+        'publishing server, so it could not be verified as genuine and was not shown.'
+      )
+    case 'binding-unavailable':
+      return (
+        'The author\'s publishing server could not be reached to check ' +
+        'this recipe, so it was not shown. Try again in a moment.'
+      )
+    case 'binding-unknown':
+      return (
+        'Whether this recipe is genuinely from its author could not be ' +
+        'confirmed, so it was not shown. Try again in a moment.'
+      )
+    case 'authorDid-mismatch':
+      return (
+        'The discovery service returned a recipe for a different author ' +
+        'than the one requested, so it was not shown.'
+      )
+    default:
+      return (
+        `This recipe failed its device-signature check (${reason}) and was ` +
+        `not shown as genuinely from its author.`
+      )
   }
 }
 
@@ -458,11 +494,52 @@ export async function verifyPublicRecipe(
 export interface FetchPublicRecipeOptions {
   /** PLC directory base URL (default https://plc.directory). */
   plcUrl?: string
-  /** First PDS to try for the binding — the viewer's own PDS URL
-   * (testnet / single-PDS deployments). Falls back to PLC resolution. */
+  /** Fallback PDS for the binding when PLC yields no PDS (see
+   * FetchAuthorBindingOptions — never consulted when PLC resolved one). */
   authorPdsUrl?: string
   /** Trust-on-first-use pin store (default: localStorage-backed). */
   pinStore?: KeyValueStore
+  /**
+   * Overall deadline for the open path (default
+   * DISCOVER_OPEN_TIMEOUT_MS). Tests only — production uses the default.
+   */
+  openTimeoutMs?: number
+}
+
+/**
+ * Overall deadline for the Discover open path (rel L7): the AppView
+ * fetch alone can take up to 3 URL shapes × 30s and the binding fetch
+ * up to 3 candidates × 15s (~135s worst case) with no overall bound.
+ * One deadline caps the whole open — AppView shapes + PLC + PDS —
+ * so a hung upstream fails this open instead of pinning the panel.
+ */
+export const DISCOVER_OPEN_TIMEOUT_MS = 60_000
+
+function isAbortError(e: unknown): boolean {
+  return (
+    typeof e === 'object' &&
+    e !== null &&
+    ((e as { name?: unknown }).name === 'AbortError' ||
+      (e as { name?: unknown }).name === 'TimeoutError')
+  )
+}
+
+/**
+ * Combine a per-call signal with the open deadline (rel L7). Both
+ * must be able to abort the fetch: the per-call timeout still bounds
+ * a single slow upstream, the deadline bounds the whole open.
+ * Falls back to the per-call signal alone where AbortSignal.any is
+ * unavailable (older WebViews) — the per-call timeouts still apply.
+ */
+function withDeadline(
+  signal: AbortSignal | null | undefined,
+  deadline: AbortSignal,
+): AbortSignal {
+  if (!signal) return deadline
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, deadline])
+  }
+  return signal
 }
 
 /** Fetch one full public record from the AppView by author DID + rkey. */
@@ -476,6 +553,14 @@ export async function fetchPublicRecipe(
   // Sec L14: refuse a plaintext AppView URL to a non-local host.
   assertSafeHttpUrl(appViewUrl, 'Discovery (AppView) URL')
   const base = trimSlash(appViewUrl)
+  // Rel L7: one overall deadline for the whole open path, applied to
+  // every fetch this open makes (AppView shapes + PLC + PDS) by
+  // wrapping the caller's fetch.
+  const deadline = AbortSignal.timeout(
+    options.openTimeoutMs ?? DISCOVER_OPEN_TIMEOUT_MS,
+  )
+  const boundedFetch: FetchFn = (url, init) =>
+    fetchFn(url, { ...init, signal: withDeadline(init?.signal, deadline) })
   const attempts = [
     `${base}/recipe/${encodeURIComponent(did)}/${encodeURIComponent(rkey)}`,
     `${base}/recipe?${new URLSearchParams({ did, rkey }).toString()}`,
@@ -483,7 +568,23 @@ export async function fetchPublicRecipe(
   ]
   let lastStatus = 0
   for (const url of attempts) {
-    const { status, data } = await getJson(fetchFn, url)
+    let status: number
+    let data: unknown
+    try {
+      ;({ status, data } = await getJson(boundedFetch, url))
+    } catch (e) {
+      // A hung AppView used to surface a bare abort ("The operation
+      // was aborted") or pin the panel; the open now fails with a
+      // plain timeout the UI can word honestly.
+      if (isAbortError(e)) {
+        throw new AtprotoError(
+          `Discover timed out after ${options.openTimeoutMs ?? DISCOVER_OPEN_TIMEOUT_MS} ms`,
+          408,
+          'TimeoutError',
+        )
+      }
+      throw e
+    }
     lastStatus = status
     if (status === 404) continue
     if (status < 200 || status >= 300) {
@@ -528,12 +629,21 @@ export async function fetchPublicRecipe(
     // S3/H-N4: the binding is fetched from the author's PDS (never the
     // AppView) and verified here; the recipe is checked against the
     // PDS-bound key, not the hub-served one.
+    // Sec N-D / rel L8: the envelope DID is the AppView's claim, not the
+    // request — a dishonest AppView could swap one genuine author's
+    // recipe for another's. A legitimate response for (did, rkey)
+    // always carries the requested DID and rkey, so any mismatch is
+    // rejected outright (the rkey is checked too: the same swap works
+    // by rkey alone).
+    if (full.did !== did || full.rkey !== rkey) {
+      throw new RecipeVerificationError('authorDid-mismatch')
+    }
     if (typeof full.deviceDid !== 'string' || full.deviceDid.length === 0) {
       throw new RecipeVerificationError('missing-deviceDid')
     }
     let binding
     try {
-      binding = await fetchAuthorBinding(full.did, full.deviceDid, fetchFn, {
+      binding = await fetchAuthorBinding(full.did, full.deviceDid, boundedFetch, {
         plcUrl: options.plcUrl,
         authorPdsUrl: options.authorPdsUrl,
       })

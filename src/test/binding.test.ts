@@ -139,6 +139,8 @@ interface MockStackOpts {
   webDoc?: Record<string, unknown> | null
   /** When set, every getRecord answers with this HTTP status (e.g. 500). */
   getRecordStatus?: number
+  /** When set, every getRecord answers with this uri instead of the requested one. */
+  getRecordUri?: string
 }
 
 function mockStack(opts: MockStackOpts) {
@@ -183,7 +185,7 @@ function mockStack(opts: MockStackOpts) {
         return json({ error: 'RecordNotFound', message: 'Record not found' }, 400)
       }
       return json({
-        uri: `at://${ACCT}/kitchen.longtable.pubkey/${rkey}`,
+        uri: opts.getRecordUri ?? `at://${ACCT}/kitchen.longtable.pubkey/${rkey}`,
         cid: 'bafybinding',
         value: binding,
       })
@@ -323,7 +325,7 @@ describe('resolveAuthorPdsUrl', () => {
 })
 
 describe('fetchAuthorBinding', () => {
-  it('fetches and verifies the genuine binding via the hint PDS (no PLC call)', async () => {
+  it('resolves via PLC first and verifies the genuine binding (hint names the same PDS)', async () => {
     const identity = await identityFromSeed(SEED)
     const { fetchFn, calls } = mockStack({
       served: {},
@@ -334,13 +336,17 @@ describe('fetchAuthorBinding', () => {
     })
     expect(binding.deviceDid).toBe(identity.did)
     expect(binding.devicePublicKey).toBe(u8ToBase64(identity.publicKey))
-    expect(calls.some((u) => u.startsWith(PLC_URL))).toBe(false)
-    expect(calls.some((u) => u.includes('com.atproto.repo.getRecord'))).toBe(true)
+    // PLC-first (H2): the PLC directory IS consulted, and the hint —
+    // which names the same PDS PLC resolved — costs no second fetch.
+    expect(calls.some((u) => u.startsWith(PLC_URL))).toBe(true)
+    expect(
+      calls.filter((u) => u.includes('com.atproto.repo.getRecord')),
+    ).toHaveLength(1)
   })
 
-  it('falls back to PLC resolution when the hint PDS has no binding', async () => {
+  it('never consults a hint PDS that differs from the PLC-resolved PDS', async () => {
     const identity = await identityFromSeed(SEED)
-    const { fetchFn } = mockStack({
+    const { fetchFn, calls } = mockStack({
       served: {},
       pdsBindings: new Map([
         [OTHER_PDS_URL, new Map()],
@@ -351,6 +357,78 @@ describe('fetchAuthorBinding', () => {
       authorPdsUrl: OTHER_PDS_URL,
     })
     expect(binding.deviceDid).toBe(identity.did)
+    expect(
+      calls.some(
+        (u) => u.includes('com.atproto.repo.getRecord') && u.startsWith(OTHER_PDS_URL),
+      ),
+    ).toBe(false)
+  })
+
+  it('rejects a hub forgery served by the hint PDS: the hint is never fetched', async () => {
+    const author = await identityFromSeed(SEED)
+    const hub = await identityFromSeed(HUB_SEED)
+    // The hub's fake PDS holds a fully VALID binding for the hub's own
+    // device (signed by the hub key over the author's account DID) —
+    // under the old hint-first order this verified and the forgery
+    // passed. PLC-first, the author's PDS is the only authority: it
+    // has no binding for the hub device, so this is binding-not-found.
+    const { fetchFn, calls } = mockStack({
+      served: {},
+      pdsBindings: new Map([
+        [OTHER_PDS_URL, await bindingsFor(hub)],
+        [PDS_URL, await bindingsFor(author)],
+      ]),
+    })
+    await expect(
+      fetchAuthorBinding(ACCT, hub.did, fetchFn, { authorPdsUrl: OTHER_PDS_URL }),
+    ).rejects.toMatchObject({ reason: 'binding-not-found' })
+    expect(
+      calls.some(
+        (u) => u.includes('com.atproto.repo.getRecord') && u.startsWith(OTHER_PDS_URL),
+      ),
+    ).toBe(false)
+  })
+
+  it('consults the hint only when PLC yields no PDS', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn } = mockStack({
+      served: {},
+      pdsBindings: new Map([[OTHER_PDS_URL, await bindingsFor(identity)]]),
+      plcPdsUrl: null,
+    })
+    const binding = await fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+      authorPdsUrl: OTHER_PDS_URL,
+    })
+    expect(binding.deviceDid).toBe(identity.did)
+  })
+
+  it('throws binding-unknown when the PLC lookup itself fails, without consulting the hint', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn, calls } = mockStack({
+      served: {},
+      pdsBindings: new Map([[OTHER_PDS_URL, await bindingsFor(identity)]]),
+      plcStatus: 500,
+    })
+    await expect(
+      fetchAuthorBinding(ACCT, identity.did, fetchFn, { authorPdsUrl: OTHER_PDS_URL }),
+    ).rejects.toMatchObject({ reason: 'binding-unknown' })
+    expect(
+      calls.some(
+        (u) => u.includes('com.atproto.repo.getRecord') && u.startsWith(OTHER_PDS_URL),
+      ),
+    ).toBe(false)
+  })
+
+  it('throws binding-uri-mismatch when the PDS answers with another record uri', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn } = mockStack({
+      served: {},
+      pdsBindings: new Map([[PDS_URL, await bindingsFor(identity)]]),
+      getRecordUri: `at://${ACCT}/kitchen.longtable.pubkey/someone-else`,
+    })
+    await expect(
+      fetchAuthorBinding(ACCT, identity.did, fetchFn, { authorPdsUrl: PDS_URL }),
+    ).rejects.toMatchObject({ reason: 'binding-uri-mismatch' })
   })
 
   it('throws binding-not-found when no PDS has the binding', async () => {
@@ -370,7 +448,7 @@ describe('fetchAuthorBinding', () => {
     ).rejects.toBeInstanceOf(BindingVerificationError)
   })
 
-  it('fails closed on a tampered binding and does NOT fall through to another PDS', async () => {
+  it('fails closed on a tampered binding and does NOT fall through to the hint PDS', async () => {
     const identity = await identityFromSeed(SEED)
     const tampered = await bindingRecordFor(identity)
     const sig = base64ToU8(tampered.signature as string)
@@ -382,13 +460,14 @@ describe('fetchAuthorBinding', () => {
     const { fetchFn } = mockStack({
       served: {},
       pdsBindings: new Map([
-        // The hint PDS serves the TAMPERED binding; the PLC PDS has the genuine one.
-        [OTHER_PDS_URL, tamperedMap],
-        [PDS_URL, await bindingsFor(identity)],
+        // The PLC-resolved PDS serves the TAMPERED binding; the hint
+        // PDS has the genuine one.
+        [PDS_URL, tamperedMap],
+        [OTHER_PDS_URL, await bindingsFor(identity)],
       ]),
     })
     // A tampered binding is positive evidence, not a wrong address:
-    // the genuine copy on the other PDS must NOT rescue it.
+    // the genuine copy on the hint PDS must NOT rescue it.
     await expect(
       fetchAuthorBinding(ACCT, identity.did, fetchFn, { authorPdsUrl: OTHER_PDS_URL }),
     ).rejects.toMatchObject({ reason: 'binding-signature-invalid' })
@@ -409,13 +488,15 @@ describe('fetchAuthorBinding', () => {
     ).rejects.toMatchObject({ reason: 'binding-deviceDid-mismatch' })
   })
 
-  it('throws binding-unavailable when the PDS and PLC are both unreachable', async () => {
+  it('throws binding-unknown when the PDS and PLC are both unreachable', async () => {
     const identity = await identityFromSeed(SEED)
     const failing: (url: string) => Promise<Response> = async () => {
       throw new Error('network down')
     }
+    // The PLC lookup itself fails, so the binding's existence is
+    // unknown — not proven absent (rel L20).
     await expect(fetchAuthorBinding(ACCT, identity.did, failing)).rejects.toMatchObject({
-      reason: 'binding-unavailable',
+      reason: 'binding-unknown',
     })
   })
 })
@@ -509,7 +590,7 @@ describe('fetchPublicRecipe hub-substitution (S3/H-N4)', () => {
     expect(second.deviceSeenBefore).toBe(true)
   })
 
-  it('falls back to PLC resolution when the hint PDS has no binding', async () => {
+  it('ignores a hint PDS that differs from the PLC-resolved PDS', async () => {
     const author = await identityFromSeed(SEED)
     const served = await signedServedRecord(author)
     const { fetchFn } = mockStack({
@@ -525,6 +606,98 @@ describe('fetchPublicRecipe hub-substitution (S3/H-N4)', () => {
     })
     expect(rec.name).toBe('Tomato Soup')
     expect(rec.bindingVerifiedVia).toBe('pds')
+  })
+
+  it('rejects an envelope DID that is not the requested author (sec N-D / rel L8)', async () => {
+    const author = await identityFromSeed(SEED)
+    const served = await signedServedRecord(author)
+    served.did = 'did:plc:someoneelse'
+    const { fetchFn } = mockStack({
+      served,
+      pdsBindings: new Map([[PDS_URL, await bindingsFor(author)]]),
+    })
+    expect(
+      await rejectionReason(
+        fetchPublicRecipe(APPVIEW, ACCT, 'recipe-1', fetchFn, {
+          authorPdsUrl: PDS_URL,
+          pinStore: memoryStore(),
+        }),
+      ),
+    ).toBe('authorDid-mismatch')
+  })
+
+  it('rejects an envelope rkey that is not the requested rkey (sec N-D / rel L8)', async () => {
+    const author = await identityFromSeed(SEED)
+    const served = await signedServedRecord(author)
+    served.rkey = 'recipe-other'
+    const { fetchFn } = mockStack({
+      served,
+      pdsBindings: new Map([[PDS_URL, await bindingsFor(author)]]),
+    })
+    expect(
+      await rejectionReason(
+        fetchPublicRecipe(APPVIEW, ACCT, 'recipe-1', fetchFn, {
+          authorPdsUrl: PDS_URL,
+          pinStore: memoryStore(),
+        }),
+      ),
+    ).toBe('authorDid-mismatch')
+  })
+
+  it('words binding failures distinctly: unavailable is not not-found (rel L7)', async () => {
+    const author = await identityFromSeed(SEED)
+    const hub = await identityFromSeed(HUB_SEED)
+    const messageFor = async (p: Promise<unknown>): Promise<string> => {
+      try {
+        await p
+        return 'no-throw'
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e)
+      }
+    }
+    // Proven absence (hub forgery): the not-found copy names it.
+    const forged = await signedServedRecord(hub, 'Tomato Soup (HUB FORGERY)')
+    const notFound = await messageFor(
+      fetchPublicRecipe(APPVIEW, ACCT, 'recipe-1', mockStack({
+        served: forged,
+        pdsBindings: new Map([[PDS_URL, await bindingsFor(author)]]),
+      }).fetchFn, { authorPdsUrl: PDS_URL, pinStore: memoryStore() }),
+    )
+    expect(notFound).toMatch(/No device binding was found/)
+    // Transient outage: the unavailable copy says to try again.
+    const served = await signedServedRecord(author)
+    const unavailable = await messageFor(
+      fetchPublicRecipe(APPVIEW, ACCT, 'recipe-1', mockStack({
+        served,
+        pdsBindings: new Map(),
+        plcPdsUrl: null,
+        getRecordStatus: 500,
+      }).fetchFn, { authorPdsUrl: OTHER_PDS_URL, pinStore: memoryStore() }),
+    )
+    expect(unavailable).toMatch(/could not be reached/)
+    expect(unavailable).not.toBe(notFound)
+  })
+
+  it('fails the open on the overall deadline instead of hanging (rel L7)', async () => {
+    const hanging = (_url: string, init?: RequestInit): Promise<Response> =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal
+        if (signal?.aborted) {
+          reject(new DOMException('The operation was aborted', 'AbortError'))
+          return
+        }
+        signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('The operation was aborted', 'AbortError')),
+          { once: true },
+        )
+      })
+    await expect(
+      fetchPublicRecipe(APPVIEW, ACCT, 'recipe-1', hanging, {
+        pinStore: memoryStore(),
+        openTimeoutMs: 50,
+      }),
+    ).rejects.toMatchObject({ status: 408 })
   })
 
   it('fails closed when the binding cannot be fetched at all — binding-unavailable', async () => {

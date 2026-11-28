@@ -418,6 +418,39 @@ function dropPublication(recipeId: string, kv: PublicKv): void {
 // ---------------------------------------------------------------------------
 
 /**
+ * Session cache of verified bindings (rel L13): account DID + device
+ * DID + PDS URL → the device public key verified against that PDS in
+ * this session. The cache is in-memory only (never persisted): a new
+ * process re-verifies from the PDS, and a different PDS URL is a
+ * different entry, so an account move re-checks against the new PDS.
+ * It is consulted ONLY when the live re-check fails (below) — a
+ * missing binding (404) still self-heals by rewrite on every publish,
+ * so the cache can never mask a deleted binding.
+ */
+const verifiedBindingCache = new Map<string, string>()
+
+/** Test hook: drop the session binding cache (unit tests only). */
+export function clearVerifiedBindingCache(): void {
+  verifiedBindingCache.clear()
+}
+
+function bindingCacheKey(
+  sessionDid: string,
+  deviceDid: string,
+  pdsUrl: string,
+): string {
+  return `${sessionDid}|${deviceDid}|${pdsUrl}`
+}
+
+/**
+ * The user-facing notice when a mismatched binding is replaced
+ * (rel L14). Returned through the caller's onBindingReplaced callback,
+ * never thrown: the replacement itself succeeded.
+ */
+export const BINDING_REPLACED_NOTICE =
+  'The publishing binding stored for this device did not match this device, so it was replaced with a fresh binding.'
+
+/**
  * Ensure the account's `kitchen.longtable.pubkey` record for THIS device
  * binds this device key, at its per-device rkey (H-N1). Writes the record
  * only when it is missing or bound to a different key. Returns true when
@@ -428,22 +461,61 @@ function dropPublication(recipeId: string, kv: PublicKv): void {
  * record is never read or overwritten here. The AppView verifies each
  * recipe against its own device's binding, so two devices flip-flopping
  * no longer un-publish each other's recipes.
+ *
+ * Rel L13: a transient PDS failure on the re-check does not abort the
+ * publish when the binding was already verified earlier this session —
+ * the check is non-fatal and the publish proceeds on the cached
+ * binding. A cold cache still fails closed (the error is rethrown).
+ * Rel L14: overwriting a non-matching binding is logged and reported
+ * through `onBindingReplaced` — a tampered binding is never repaired
+ * silently.
  */
 export async function ensurePubkeyBinding(
   client: AtprotoClient,
   session: AtprotoSession,
   identity: Identity,
   kv: KeyValueStore = localStorageSafe(),
+  onBindingReplaced?: (notice: string) => void,
 ): Promise<boolean> {
   const rkey = await pubkeyRkeyForDeviceDid(identity.did)
-  const existing = await client.getRecord(session.did, PUBKEY_COLLECTION, rkey)
   const devicePublicKey = u8ToBase64(identity.publicKey)
+  const cacheKey = bindingCacheKey(session.did, identity.did, client.pdsUrl)
+  let existing: Awaited<ReturnType<typeof client.getRecord>>
+  try {
+    existing = await client.getRecord(session.did, PUBKEY_COLLECTION, rkey)
+  } catch (e) {
+    // Rel L13: getRecord throws on any non-404 error (network failure,
+    // timeout, 5xx). When this session already verified this binding,
+    // the check failure is non-fatal — the publish proceeds on the
+    // cached binding instead of aborting. Without a cached binding
+    // there is nothing to fall back on: fail closed.
+    if (verifiedBindingCache.get(cacheKey) === devicePublicKey) {
+      console.warn(
+        'pubkey binding re-check failed; publishing with the binding verified earlier this session',
+        e,
+      )
+      return false
+    }
+    throw e
+  }
   if (
     existing &&
     existing.value.deviceDid === identity.did &&
     existing.value.devicePublicKey === devicePublicKey
   ) {
+    verifiedBindingCache.set(cacheKey, devicePublicKey)
     return false
+  }
+  if (existing) {
+    // Rel L14: the record at the own rkey binds a different device/key.
+    // Same-deviceDid/different-key is impossible for a legitimate
+    // writer, so this is self-healing — but a tampered binding must
+    // never be repaired silently: log it and tell the caller, which
+    // surfaces it to the user.
+    console.warn(
+      'pubkey binding: the binding stored at this device\'s rkey did not match this device — replacing it',
+    )
+    onBindingReplaced?.(BINDING_REPLACED_NOTICE)
   }
   const msg = utf8ToU8(pubkeyBindingMessage(session.did, identity.did, devicePublicKey))
   const signature = u8ToBase64(await signDetached(identity, msg))
@@ -460,6 +532,7 @@ export async function ensurePubkeyBinding(
     rkey,
     record: { ...record } as Record<string, unknown>,
   })
+  verifiedBindingCache.set(cacheKey, devicePublicKey)
   saveSession(session, kv as PublicKv)
   return true
 }
@@ -506,10 +579,11 @@ export async function publishRecipe(
   identity: Identity,
   recipe: PublishableRecipe,
   kv: KeyValueStore = localStorageSafe(),
+  opts: { onBindingReplaced?: (notice: string) => void } = {},
 ): Promise<string> {
   const provenance = getRecipeProvenance(recipe.id, kv)
   if (provenance) throw new Error(receivedRecipeRefusal(provenance))
-  await ensurePubkeyBinding(client, session, identity, kv)
+  await ensurePubkeyBinding(client, session, identity, kv, opts.onBindingReplaced)
 
   const blobs: AtprotoBlob[] = []
   try {

@@ -156,16 +156,25 @@ fetches the binding from the author's PDS, never from the AppView —
 that is the point. An AppView that serves a recipe is an index, not
 an authority: a dishonest AppView could re-sign altered content with
 its own key and serve a self-consistent forgery, so the Longtable
-client fetches the binding for the recipe's deviceDid directly from
-the author's PDS (resolving the PDS from the DID document, or from
-the viewer's own PDS as a first hint) and verifies the binding
-signature itself before it believes the recipe (`src/public/binding.ts`).
-A hub-minted device has no binding in the author's repo, so its
-forgery is rejected (`binding-not-found`). Residual trust, stated
-plainly: the author's PDS is still trusted to serve the binding
-actually in the author's repo (it holds the repo key, so a
-compromised PDS could insert a forged binding the way it could forge
-any record), and first sight of a device is trust-on-first-use — the
+client resolves the author's PDS from the DID document via PLC first
+and fetches the binding for the recipe's deviceDid directly from that
+PDS (the viewer's own PDS URL is only a fallback hint when PLC yields
+no PDS — never a first choice, since a signed-out viewer's hint is the
+hub's own PDS, the exact party this check distrusts) and verifies the
+binding signature itself before it believes the recipe
+(`src/public/binding.ts`). A hub-minted device has no binding in the
+author's repo, so its forgery is rejected (`binding-not-found`).
+Residual trust, stated plainly: the author's PDS is still trusted to
+serve the binding actually in the author's repo (it holds the repo
+key, so a compromised PDS could insert a forged binding the way it
+could forge any record), and the PLC / did:web DID-document
+resolution itself is trusted without signature verification (sec N-C):
+the client fetches the DID document and trusts `d.id === accountDid`
+plus the named PDS endpoint, so a compromised PLC directory could
+redirect an author's DID to an attacker PDS — the same class as the
+PDS residual, one step further up the chain, and an inherent ATProto
+trust root (there is no signature on a PLC DID document to verify
+against). First sight of a device is trust-on-first-use — the
 client pins devices per author and the detail view shows the
 deviceDid plus known/new status, so a substitution after first sight
 is visible.
