@@ -605,11 +605,20 @@ async function main() {
       },
     })
     step('forge setup: tampered record written to author repo (genuine signature)', tampered.status === 200, `HTTP ${tampered.status}`)
+    // S16 (Int M1): the AppView validates rkey === longtableId BEFORE
+    // the device-signature check, so a tampered record whose rkey differs
+    // from its longtableId is counted as validation-rejected, not
+    // signature-rejected. Either counter increasing proves the record was
+    // rejected at ingest; the security property is the rejection, not
+    // which counter it lands in.
+    const rejectedBefore =
+      (statsBeforeTamper?.signatureRejected ?? 0) + (statsBeforeTamper?.validationRejected ?? 0)
     const tamperRejected = await pollUntil(async () => {
       const st = await appviewStats()
-      return st && (st.signatureRejected ?? 0) > (statsBeforeTamper?.signatureRejected ?? 0) ? st : null
+      const rejectedNow = (st?.signatureRejected ?? 0) + (st?.validationRejected ?? 0)
+      return st && rejectedNow > rejectedBefore ? st : null
     }, 30000, 500)
-    step('appview: tampered record counted as signature-rejected', !!tamperRejected.value)
+    step('appview: tampered record counted as rejected', !!tamperRejected.value)
     const tamperSearch = await appviewSearch({ q: STEW })
     step('appview: tampered record NOT in search', !tamperSearch.some((r) => r.rkey === 'tampered-stew'))
     const tamperRecipe = await fetch(`${APPVIEW}/recipe/${encodeURIComponent(AUTHOR.did)}/tampered-stew`)
