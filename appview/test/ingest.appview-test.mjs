@@ -279,6 +279,25 @@ describe('device-signature gate (C2)', () => {
     expect(ingestor.stats.signatureRejected).toBe(1)
   })
 
+  it('rejects a bare-string image ref in validation, not as unhashable (rel L19)', async () => {
+    // The signer never emits a bare-string ref, so the record has no
+    // well-defined hash — but the failure belongs to validation, not
+    // to the signature gate: it must count as validation-rejected
+    // (invalid-record:bad-images), not unhashable-record. The images
+    // are swapped in AFTER signing, the way the device-signature test
+    // does it (signing a bare-string ref throws by design).
+    const record = signedRecipeRecord(device, DID, 'Bare Ref Soup', ['1 egg'])
+    record.images = [{ ref: 'bafyimg1' }]
+    state.records = [recipeEntry('a', record), bindingEntryFor(device)]
+    const res = await ingestor.reconcileRepo(DID)
+    expect(res.ok).toBe(true)
+    expect(index.count()).toBe(0)
+    expect(ingestor.stats.validationRejected).toBe(1)
+    expect(ingestor.stats.signatureRejected).toBe(0)
+    expect(res.validationRejected).toBe(1)
+    expect(res.rejected).toBe(1)
+  })
+
   it('rebinding to a new device keeps recipes signed by the old device (H-N1)', async () => {
     // Device A publishes first (per-device binding, as the client does now).
     const recipeA = signedRecipeRecord(device, DID, 'Alpha Soup', ['1 egg'])

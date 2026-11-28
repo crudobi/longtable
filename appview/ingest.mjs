@@ -213,14 +213,19 @@ export function validateRecipeRecord(record) {
     for (const img of record.images) {
       const ref = img?.ref
       // Image refs accept the live CAR-decoded CID-object shape as well
-      // as the JSON string / {$link} shapes: reconcile verifies records
-      // from getAndParseRecord (dag-cbor), where a blob ref is a
+      // as the {$link} shape: reconcile verifies records from
+      // getAndParseRecord (dag-cbor), where a blob ref is a
       // multiformats CID object, not {$link}. See cidObjectToString.
+      // A BARE-STRING ref is rejected here (rel L19): the signer never
+      // emits that shape, so the canonical hash of such a record is
+      // undefined — imageCid throws on it and the record used to fail
+      // signature as `unhashable-record` (fail-closed, mislabeled).
+      // Rejecting in validation labels it correctly
+      // (`validation-rejected`, `invalid-record:bad-images`) instead.
       const ok =
         img !== null &&
         typeof img === 'object' &&
-        (typeof ref === 'string' ||
-          typeof ref?.$link === 'string' ||
+        (typeof ref?.$link === 'string' ||
           cidObjectToString(ref) !== null)
       if (!ok) return 'invalid-record:bad-images'
     }

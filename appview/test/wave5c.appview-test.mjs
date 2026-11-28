@@ -257,7 +257,7 @@ describe('Int M1: lexicon/per-record validation on ingest', () => {
       cookTimeMinutes: 10,
       recipeYield: '4 servings',
       tags: ['soup'],
-      images: [{ ref: { $link: 'bafyfake' } }, { ref: 'bafyfake2' }],
+      images: [{ ref: { $link: 'bafyfake' } }, { ref: { $link: 'bafyfake2' } }],
       deviceSignature: 'c2lnbmF0dXJl',
     })
     expect(validateRecipeRecord(ok)).toBeNull()
@@ -300,6 +300,11 @@ describe('Int M1: lexicon/per-record validation on ingest', () => {
     ['tag over 64', record('X', [], { tags: ['x'.repeat(65)] }), 'invalid-record:bad-tags'],
     ['11 images', record('X', [], { images: Array(11).fill({ ref: 'bafy' }) }), 'invalid-record:bad-images'],
     ['image with no ref', record('X', [], { images: [{ nope: 1 }] }), 'invalid-record:bad-images'],
+    // Rel L19: a bare-string ref is not a shape the signer ever emits
+    // (the client hash, the AppView hash and the offline verifier all
+    // throw on it) — validation rejects it instead of passing it on
+    // to fail as unhashable-record at the signature gate.
+    ['bare-string image ref', record('X', [], { images: [{ ref: 'bafyfake' }] }), 'invalid-record:bad-images'],
     ['image ref that looks like a CID but is not one', record('X', [], { images: [{ ref: { code: 0x55, version: 1 } }] }), 'invalid-record:bad-images'],
     ['deviceSignature over 256', record('X', [], { deviceSignature: 'x'.repeat(257) }), 'invalid-record:bad-deviceSignature'],
     ['bad updatedAt', record('X', [], { updatedAt: 'garbage' }), 'invalid-record:bad-updatedAt'],
