@@ -282,8 +282,14 @@ export async function applyVisibilityFlow(
     const client = new AtprotoClient(session.pdsUrl, {
       onSessionRefresh: (s) => saveSession(s),
     })
-    await ensurePubkeyBinding(client, session, idn)
-    await publishRecipe(client, session, idn, { ...recipe, id })
+    // Rel L14: a replaced mismatched binding surfaces as a flow
+    // warning (UI + localhost API), the same channel as the
+    // friends-shares-live notice below — never silently repaired.
+    const onBindingReplaced = (notice: string) => warnings.push(notice)
+    await ensurePubkeyBinding(client, session, idn, undefined, onBindingReplaced)
+    await publishRecipe(client, session, idn, { ...recipe, id }, undefined, {
+      onBindingReplaced,
+    })
     await updateRecipe(repo, index, id, { visibility: 'public' })
     // Int L14: the friends shares stay live on purpose (see
     // FRIENDS_SHARES_LIVE_NOTICE) — flag it in the returned warnings

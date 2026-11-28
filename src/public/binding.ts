@@ -13,15 +13,20 @@
  * The fix — fetch the binding through a verifiable channel and verify
  * it client-side:
  *
- *   1. The client resolves the AUTHOR's PDS (the viewer's own PDS URL
- *      as a first hint — the same PDS the save-a-copy path already
- *      uses — falling back to the author's DID document via the PLC
- *      directory, which names the AtprotoPersonalDataServer endpoint)
- *      and fetches the binding record for the recipe's deviceDid
- *      DIRECTLY from that PDS with `com.atproto.repo.getRecord`,
- *      at the device's per-device rkey (H-N1). The AppView is not in
- *      this path at all: it cannot substitute a key, because the
- *      client never asks it for one.
+ *   1. The client resolves the AUTHOR's PDS FIRST from the author's
+ *      DID document via the PLC directory (or `did:web`), which names
+ *      the AtprotoPersonalDataServer endpoint, and fetches the binding
+ *      record for the recipe's deviceDid DIRECTLY from that PDS with
+ *      `com.atproto.repo.getRecord`, at the device's per-device rkey
+ *      (H-N1). The AppView is not in this path at all: it cannot
+ *      substitute a key, because the client never asks it for one.
+ *      The caller's `authorPdsUrl` hint (the viewer's own PDS URL)
+ *      is consulted ONLY when PLC yields no PDS, or — equivalently —
+ *      when it names the same PDS PLC resolved: a hint PDS that
+ *      disagrees with PLC is never trusted. (Wave 2, H2: the old
+ *      hint-first order let a malicious hub running a fake PDS forge
+ *      a binding for any author when signed out, because the hint
+ *      was then the hub's own PDS URL.)
  *   2. The client verifies the binding signature itself
  *      (`verifyPubkeyBindingRecord` — the client port of the AppView's
  *      `verifyPubkeyBinding`): the device key must match its did:key,
@@ -57,6 +62,17 @@
  *   bundle weight to the app for no additional security in this
  *   channel. The offline verifier (scripts/verify-public) still does
  *   the full CAR check for auditors.
+ * - The PLC / did:web DID-document resolution itself is trusted
+ *   without signature verification (sec N-C): `resolveAuthorPdsUrl`
+ *   fetches the DID document and trusts `d.id === accountDid` plus
+ *   the named PDS endpoint. A compromised PLC directory could
+ *   redirect an author's DID to an attacker PDS serving a forged
+ *   binding + recipes — the same class as the PDS residual above,
+ *   one step further up the chain. This is an inherent ATProto
+ *   trust root (the PLC directory is the DID method's authority),
+ *   not a check this client can strengthen: there is no signature
+ *   on a PLC DID document to verify against. Recorded here so the
+ *   residual is named next to the PDS one, not hidden.
  * - First sight is trust-on-first-use. A deviceDid the viewer has
  *   never seen before cannot be distinguished from a forgery on
  *   first sight by any check in this file — the binding signature
@@ -105,6 +121,8 @@ export type BindingReason =
   | 'binding-deviceDid-mismatch'
   | 'binding-not-found'
   | 'binding-unavailable'
+  | 'binding-unknown'
+  | 'binding-uri-mismatch'
 
 /** Thrown (fail closed) when the author's binding cannot be verified. */
 export class BindingVerificationError extends Error {
@@ -231,59 +249,104 @@ interface DidDocService {
 }
 
 /**
+ * How the author's PDS resolution came out (rel L20): 'ok' names the
+ * PDS, 'no-pds' means the directory answered but the DID document
+ * names no PDS (or the DID has no resolution channel), and
+ * 'unavailable' means the lookup itself was inconclusive — the
+ * directory could not be reached, answered with a server error, or
+ * served a document that cannot be trusted (wrong id, unparsable).
+ * 'no-pds' and 'unavailable' are NOT the same fact: the first says
+ * there is no authoritative PDS to ask, the second says the binding's
+ * existence is unknown.
+ */
+export type AuthorPdsResolution =
+  | { status: 'ok'; url: string }
+  | { status: 'no-pds' }
+  | { status: 'unavailable' }
+
+/**
  * Resolve the author's PDS URL from their DID document. `did:plc` DIDs
  * resolve via the PLC directory; `did:web` DIDs resolve via
  * `https://<host>/.well-known/did.json`. Returns the PDS endpoint, or
  * null when the DID cannot be resolved or names no PDS — null is not an
  * error here, it just means this channel is unavailable and the caller
- * falls through to its other candidates (or fails closed).
+ * falls through to its other candidates (or fails closed). Use
+ * resolveAuthorPdsUrlDetailed when the caller must tell a definitive
+ * "no PDS" apart from an inconclusive lookup (fetchAuthorBinding does).
  */
 export async function resolveAuthorPdsUrl(
   accountDid: string,
   fetchFn: FetchFn,
   plcUrl: string = DEFAULT_PLC_URL,
 ): Promise<string | null> {
+  const res = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, plcUrl)
+  return res.status === 'ok' ? res.url : null
+}
+
+/**
+ * Detailed form of resolveAuthorPdsUrl (see AuthorPdsResolution).
+ * A 404 from the directory is 'no-pds' — the DID document is absent,
+ * so no PDS is named — while any other non-OK status, a network
+ * failure, an unparsable body, or a document whose id is not the
+ * requested DID is 'unavailable': the lookup is inconclusive, and a
+ * caller that treated it as "no PDS" would mislabel an unknown
+ * binding as not-found (rel L20).
+ */
+export async function resolveAuthorPdsUrlDetailed(
+  accountDid: string,
+  fetchFn: FetchFn,
+  plcUrl: string = DEFAULT_PLC_URL,
+): Promise<AuthorPdsResolution> {
   // Sec L14: a plaintext PLC directory to a non-local host is not
   // a usable channel (did:web resolution is always https).
   if (
     accountDid.startsWith('did:plc:') &&
     !isSafeEndpointUrl(plcUrl, 'http')
   ) {
-    return null
+    return { status: 'no-pds' }
   }
   let docUrl: string
   if (accountDid.startsWith('did:plc:')) {
     docUrl = `${trimSlash(plcUrl)}/${accountDid}`
   } else if (accountDid.startsWith('did:web:')) {
     const parts = accountDid.slice('did:web:'.length).split(':')
-    if (parts.length === 0 || !parts[0]) return null
+    if (parts.length === 0 || !parts[0]) return { status: 'no-pds' }
     const host = decodeURIComponent(parts[0])
     const path = parts.slice(1).map((p) => decodeURIComponent(p)).join('/')
     docUrl = path
       ? `https://${host}/${path}/.well-known/did.json`
       : `https://${host}/.well-known/did.json`
   } else {
-    return null
+    return { status: 'no-pds' }
+  }
+  let res: Response
+  try {
+    res = await fetchFn(docUrl, { signal: AbortSignal.timeout(BINDING_FETCH_TIMEOUT_MS) })
+  } catch {
+    return { status: 'unavailable' }
+  }
+  if (!res.ok) {
+    return res.status === 404 ? { status: 'no-pds' } : { status: 'unavailable' }
   }
   let doc: unknown
   try {
-    const res = await fetchFn(docUrl, { signal: AbortSignal.timeout(BINDING_FETCH_TIMEOUT_MS) })
-    if (!res.ok) return null
     doc = await res.json()
   } catch {
-    return null
+    return { status: 'unavailable' }
   }
-  if (typeof doc !== 'object' || doc === null) return null
+  if (typeof doc !== 'object' || doc === null) return { status: 'unavailable' }
   const d = doc as { id?: unknown; service?: unknown }
-  if (d.id !== accountDid) return null
+  if (d.id !== accountDid) return { status: 'unavailable' }
   const services = Array.isArray(d.service) ? (d.service as DidDocService[]) : []
   const pds = services.find(
     (s) =>
       (typeof s?.id === 'string' && s.id === '#atproto_pds') ||
       (typeof s?.type === 'string' && s.type === 'AtprotoPersonalDataServer'),
   )
-  if (typeof pds?.serviceEndpoint !== 'string' || !pds.serviceEndpoint) return null
-  return trimSlash(pds.serviceEndpoint)
+  if (typeof pds?.serviceEndpoint !== 'string' || !pds.serviceEndpoint) {
+    return { status: 'no-pds' }
+  }
+  return { status: 'ok', url: trimSlash(pds.serviceEndpoint) }
 }
 
 // ---------------------------------------------------------------------------
@@ -293,8 +356,15 @@ export async function resolveAuthorPdsUrl(
 export interface FetchAuthorBindingOptions {
   /** PLC directory base URL (default https://plc.directory). */
   plcUrl?: string
-  /** First PDS to try — the viewer's own PDS URL (testnet / single-PDS
-   * deployments). When it 404s, the PLC-resolved PDS is tried next. */
+  /**
+   * Fallback PDS to try when PLC yields no PDS for the author — the
+   * viewer's own PDS URL (testnet / single-PDS deployments). It is
+   * NEVER consulted when PLC resolved a PDS: the PLC-resolved PDS is
+   * the authority, and a hint that names a different PDS is exactly
+   * the untrusted party H2 is about (a malicious hub's fake PDS).
+   * When the hint names the same PDS PLC resolved, it is the same
+   * fetch, not a second candidate.
+   */
   authorPdsUrl?: string
 }
 
@@ -350,6 +420,17 @@ async function fetchBindingFromPds(
     return { status: 'unavailable' }
   }
   const value = (data as { value?: unknown })?.value
+  // Defense-in-depth (H2): the response must name the record that was
+  // asked for. A PDS that answers 200 with another record's uri is
+  // misbehaving — fail closed immediately, never verify the wrong
+  // record as the binding for this device. (A missing uri is not
+  // checked: the lexicon requires it, but an absent uri is not
+  // evidence of substitution the way a different uri is.)
+  const servedUri = (data as { uri?: unknown })?.uri
+  const expectedUri = `at://${accountDid}/${PUBKEY_COLLECTION}/${rkey}`
+  if (typeof servedUri === 'string' && servedUri !== expectedUri) {
+    throw new BindingVerificationError('binding-uri-mismatch')
+  }
   const checked = await verifyPubkeyBindingRecord(accountDid, value)
   if (!checked.ok) {
     // A binding that FAILS its own signature is positive evidence of
@@ -375,17 +456,25 @@ async function fetchBindingFromPds(
 
 /**
  * Fetch + verify the binding for (`accountDid`, `deviceDid`) from the
- * author's PDS. Candidates, in order: the caller's `authorPdsUrl` hint
- * (when given — the fast path on testnet / single-PDS deployments, and
- * the only path when PLC cannot resolve the author), then the PDS
- * resolved from the author's DID document via PLC. PLC is resolved
- * LAZILY — only when the hint did not already yield the binding — so
- * a working hint costs no extra round trip. A 404 on one candidate
- * falls through to the next; a tampered binding fails closed
- * immediately. Throws BindingVerificationError when no candidate yields
- * a verified binding ('binding-not-found' when a reachable PDS said
- * the record is absent — the hub-substitution signal — else
- * 'binding-unavailable').
+ * author's PDS. PLC FIRST (H2): the author's PDS is resolved from
+ * their DID document, and the binding is fetched from that PDS alone
+ * — the caller's `authorPdsUrl` hint is consulted only when PLC yields
+ * no PDS, or when it names the same PDS PLC resolved. A hint PDS that
+ * disagrees with PLC is never fetched from: when signed out the hint
+ * is the hub's own PDS URL, the exact party S3 was designed to
+ * distrust, and a malicious hub running a fake PDS could otherwise
+ * forge a binding for any author.
+ *
+ * Reason mapping (rel L20): a PLC-resolved PDS that 404s proves the
+ * binding is absent ('binding-not-found' — the hub-substitution
+ * signal); a PLC-resolved PDS that cannot be reached is a transient
+ * failure ('binding-unavailable'); a PLC lookup that itself fails is
+ * inconclusive ('binding-unknown' — the binding's existence is
+ * unknown, and the hint is not consulted to paper over it). A
+ * tampered binding fails closed immediately, never falling through
+ * to another PDS that might serve a "better" answer. Throws
+ * BindingVerificationError when no candidate yields a verified
+ * binding.
  */
 export async function fetchAuthorBinding(
   accountDid: string,
@@ -393,7 +482,27 @@ export async function fetchAuthorBinding(
   fetchFn: FetchFn,
   options: FetchAuthorBindingOptions = {},
 ): Promise<VerifiedBinding> {
-  let sawNotFound = false
+  const plc = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, options.plcUrl)
+  if (plc.status === 'ok') {
+    // PLC named the author's PDS: it is the only authority. The hint
+    // is irrelevant here — if it names the same PDS it is the same
+    // fetch, and if it names another it is untrusted.
+    const outcome = await fetchBindingFromPds(plc.url, accountDid, deviceDid, fetchFn)
+    if (outcome.status === 'ok') return outcome.binding
+    if (outcome.status === 'not-found') {
+      throw new BindingVerificationError('binding-not-found')
+    }
+    throw new BindingVerificationError('binding-unavailable')
+  }
+  if (plc.status === 'unavailable') {
+    // The PLC lookup itself was inconclusive: the binding's existence
+    // is unknown. Fail closed WITHOUT consulting the hint — a hint
+    // answer here would let an untrusted PDS stand in for a lookup
+    // that never happened.
+    throw new BindingVerificationError('binding-unknown')
+  }
+  // PLC answered but names no PDS for the author: the hint is the
+  // only candidate left.
   if (options.authorPdsUrl) {
     const outcome = await fetchBindingFromPds(
       trimSlash(options.authorPdsUrl),
@@ -402,21 +511,12 @@ export async function fetchAuthorBinding(
       fetchFn,
     )
     if (outcome.status === 'ok') return outcome.binding
-    if (outcome.status === 'not-found') sawNotFound = true
-  }
-  const resolved = await resolveAuthorPdsUrl(accountDid, fetchFn, options.plcUrl)
-  if (
-    resolved &&
-    (!options.authorPdsUrl || trimSlash(options.authorPdsUrl) !== resolved)
-  ) {
-    const outcome = await fetchBindingFromPds(resolved, accountDid, deviceDid, fetchFn)
-    if (outcome.status === 'ok') return outcome.binding
-    if (outcome.status === 'not-found') sawNotFound = true
-  }
-  if (!options.authorPdsUrl && !resolved) {
+    if (outcome.status === 'not-found') {
+      throw new BindingVerificationError('binding-not-found')
+    }
     throw new BindingVerificationError('binding-unavailable')
   }
-  throw new BindingVerificationError(sawNotFound ? 'binding-not-found' : 'binding-unavailable')
+  throw new BindingVerificationError('binding-not-found')
 }
 
 // ---------------------------------------------------------------------------

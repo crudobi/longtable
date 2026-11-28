@@ -195,15 +195,22 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
     setSaveError(null)
     try {
       const url = appViewUrl.trim() || loadAppViewUrl()
-      // S3/H-N4: the binding check fetches from the author's PDS — the
-      // viewer's own PDS URL is the first hint (testnet / single-PDS);
-      // authors on another PDS fall back to PLC resolution inside
-      // fetchPublicRecipe.
-      setSelected(
-        await fetchPublicRecipe(url, r.did, r.rkey, undefined, {
-          authorPdsUrl: loadSession()?.pdsUrl || getActiveHub().pdsUrl,
-        }),
-      )
+      // S3/H-N4: the binding check resolves the author's PDS via PLC
+      // first — the viewer's own PDS URL is only a fallback hint when
+      // PLC yields no PDS (see binding.ts). Authors on another PDS
+      // are resolved through PLC inside fetchPublicRecipe.
+      const rec = await fetchPublicRecipe(url, r.did, r.rkey, undefined, {
+        authorPdsUrl: loadSession()?.pdsUrl || getActiveHub().pdsUrl,
+      })
+      // Sec N-D / rel L8 (defense-in-depth — fetchPublicRecipe already
+      // rejects an envelope mismatch): never display a record whose
+      // author/rkey is not the one that was asked for.
+      if (rec.did !== r.did || rec.rkey !== r.rkey) {
+        throw new Error(
+          'The discovery service returned a different recipe than the one requested — it was not shown.',
+        )
+      }
+      setSelected(rec)
     } catch (e) {
       setError(friendlyError(e, 'the discovery service'))
     } finally {

@@ -6,7 +6,7 @@
  * end to end — including the byte-exact device-signature payloads, which
  * the tests recompute independently and verify against the device key.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, beforeEach } from 'vitest'
 import sodium from 'libsodium-wrappers'
 import {
   AtprotoClient,
@@ -16,8 +16,10 @@ import {
   type AtprotoSession,
 } from '../public/atproto'
 import {
+  BINDING_REPLACED_NOTICE,
   buildRecipeRecord,
   canonicalRecipeHash,
+  clearVerifiedBindingCache,
   dataUrlToBytes,
   ensurePubkeyBinding,
   getPublication,
@@ -44,6 +46,11 @@ import { memoryStore } from '../store/recipes'
 const PDS = 'http://localhost:2583'
 const ACCT = 'did:plc:accttest'
 const SEED = new Uint8Array(32).fill(9)
+
+// Rel L13: the verified-binding cache is session state — clear it
+// between tests so each test observes a cold cache unless it warms one
+// itself (a warm cache from an earlier test would mask a re-check).
+beforeEach(() => clearVerifiedBindingCache())
 
 /** A real blob object (Int L4): buildRecipeRecord no longer fabricates one. */
 function realBlob(cid: string): AtprotoBlob {
@@ -457,6 +464,103 @@ describe('ensurePubkeyBinding', () => {
         base64ToU8(recordB.signature),
       ),
     ).toBe(true)
+  })
+
+  it('a transient PDS failure on the re-check is non-fatal once the binding was verified (rel L13)', async () => {
+    await sodium.ready
+    const fake = makeFakePds()
+    const identity = await identityFromSeed(SEED)
+    const kv = memoryStore()
+    // The re-check fails only after the first ensure verified the
+    // binding: wrap the fake fetch so getRecord throws from then on.
+    let failGetRecord = false
+    const fetchFn = (async (url: string, init?: RequestInit) => {
+      if (failGetRecord && url.includes('com.atproto.repo.getRecord')) {
+        throw new Error('network down')
+      }
+      return fake.fetchFn(url, init)
+    }) as (url: string, init?: RequestInit) => Promise<Response>
+    const client = new AtprotoClient(PDS, { fetchFn })
+    const session = await makeSession(client)
+
+    expect(await ensurePubkeyBinding(client, session, identity, kv)).toBe(true)
+    failGetRecord = true
+    // No throw, no rewrite: the publish proceeds on the cached binding.
+    expect(await ensurePubkeyBinding(client, session, identity, kv)).toBe(false)
+    expect(
+      fake.calls.filter((c) => c.path === 'com.atproto.repo.putRecord'),
+    ).toHaveLength(1)
+  })
+
+  it('a transient PDS failure with a cold cache still fails closed (rel L13)', async () => {
+    await sodium.ready
+    const fake = makeFakePds()
+    const identity = await identityFromSeed(SEED)
+    const kv = memoryStore()
+    const fetchFn = (async (url: string, init?: RequestInit) => {
+      if (url.includes('com.atproto.repo.getRecord')) {
+        throw new Error('network down')
+      }
+      return fake.fetchFn(url, init)
+    }) as (url: string, init?: RequestInit) => Promise<Response>
+    const client = new AtprotoClient(PDS, { fetchFn })
+    const session = await makeSession(client)
+    // No verified binding exists to fall back on: the error surfaces.
+    await expect(
+      ensurePubkeyBinding(client, session, identity, kv),
+    ).rejects.toThrow('network down')
+  })
+
+  it('overwriting a mismatched binding logs it and reports the notice (rel L14)', async () => {
+    await sodium.ready
+    const fake = makeFakePds()
+    const client = new AtprotoClient(PDS, { fetchFn: fake.fetchFn })
+    const session = await makeSession(client)
+    const identity = await identityFromSeed(SEED)
+    const kv = memoryStore()
+    // Stage a binding at the device's own rkey for a DIFFERENT key, as
+    // a tampered record would look: same deviceDid, wrong key.
+    const other = await identityFromSeed(new Uint8Array(32).fill(11))
+    const rkey = await pubkeyRkeyForDeviceDid(identity.did)
+    fake.records.set(fake.key(ACCT, 'kitchen.longtable.pubkey', rkey), {
+      record: {
+        $type: 'kitchen.longtable.pubkey',
+        deviceDid: identity.did,
+        devicePublicKey: u8ToBase64(other.publicKey),
+        signature: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      cid: 'bafytampered',
+    })
+    const notices: string[] = []
+    expect(
+      await ensurePubkeyBinding(client, session, identity, kv, (n) =>
+        notices.push(n),
+      ),
+    ).toBe(true)
+    expect(notices).toEqual([BINDING_REPLACED_NOTICE])
+    // The stored binding is now this device's own.
+    const stored = fake.records.get(fake.key(ACCT, 'kitchen.longtable.pubkey', rkey))
+    expect((stored?.record as Record<string, string>).devicePublicKey).toBe(
+      u8ToBase64(identity.publicKey),
+    )
+  })
+
+  it('a matching binding reports no notice (rel L14)', async () => {
+    await sodium.ready
+    const fake = makeFakePds()
+    const client = new AtprotoClient(PDS, { fetchFn: fake.fetchFn })
+    const session = await makeSession(client)
+    const identity = await identityFromSeed(SEED)
+    const kv = memoryStore()
+    expect(await ensurePubkeyBinding(client, session, identity, kv)).toBe(true)
+    const notices: string[] = []
+    expect(
+      await ensurePubkeyBinding(client, session, identity, kv, (n) =>
+        notices.push(n),
+      ),
+    ).toBe(false)
+    expect(notices).toEqual([])
   })
 })
 
