@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process';
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitForWebview } from './wait-for-webview.mjs'
 // Host layout derives from this file's location (env LT_ROOT wins):
 // the repo is <LT_ROOT>/code/longtable.
 const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -48,18 +49,10 @@ function makeDriver(udid) {
   });
 }
 
+// Wave 1 M14: the shared waitForWebview helper (same 60s budget this
+// file already used) replaces the local webview() poll.
 async function webview(driver, label) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < 60000) {
-    const ctxs = await driver.getContexts();
-    const web = ctxs.find((c) => String(c).toLowerCase().startsWith('webview'));
-    if (web) {
-      try { await driver.switchContext(web); return; }
-      catch { /* retry */ }
-    }
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-  throw new Error(`${label}: webview never appeared`);
+  await waitForWebview(driver, 60000, label)
 }
 
 const el = (driver, sel, timeout = 15000) =>

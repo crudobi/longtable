@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process'
 const ACTIVITY = 'kitchen.longtable.app.MainActivity'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitForWebview } from './wait-for-webview.mjs'
 // Host layout derives from this file's location (env LT_ROOT wins):
 // the repo is <LT_ROOT>/code/longtable.
 const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -41,14 +42,17 @@ async function makeSession(udid) {
       'appium:noReset': true,
       'appium:autoLaunch': false,
       'appium:chromedriverAutodownload': true,
+      // Wave 1 H6: the full e2e census found this session driver also
+      // lacked the cap (the brief's four files were the proofs). Its
+      // idles are short (<=15s), but the same one-line hardening
+      // applies; 300s covers any wait with margin.
+      'appium:newCommandTimeout': 300,
     },
   })
   await driver.execute('mobile: startActivity', { component: `kitchen.longtable.app/${ACTIVITY}` })
-  await sleep(1500)
-  const contexts = await driver.getContexts()
-  const webview = contexts.find((c) => c.startsWith('WEBVIEW'))
-  if (!webview) throw new Error(`no webview on ${udid}`)
-  await driver.switchContext(webview)
+  // Wave 1 M14: shared WebView poll (was a fixed 1500ms sleep + a
+  // single getContexts()). The helper switches into the WebView.
+  await waitForWebview(driver, 30000, udid)
   await (await driver.$('[data-testid="new-recipe"]')).waitForExist({ timeout: 30000 })
   return driver
 }
