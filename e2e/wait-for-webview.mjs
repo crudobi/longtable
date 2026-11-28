@@ -15,8 +15,8 @@
  */
 export async function waitForWebview(driver, timeoutMs = 30000, label = '') {
   const deadline = Date.now() + timeoutMs
-  let contexts = []
-  let lastError = null
+  let contexts
+  let lastError
   for (;;) {
     try {
       contexts = await driver.getContexts()
