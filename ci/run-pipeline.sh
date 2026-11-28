@@ -352,15 +352,63 @@ do_version_guard() {
   fi
   ci_say "version-guard: versionCode $current >= $tag_count ($tag); monotonic"
 }
+# ci_mktemp_dir (Wave 1, L-NEW-7): mktemp -d that fails closed
+# instead of silently degrading. The box /tmp can be full (it was 100%
+# full, 7.5M avail, when this landed); a bare `mktemp -d` then returns
+# an empty path and callers that treat an empty GNUPGHOME / download
+# dir as "use the default" silently lose their isolation. Try the
+# ambient TMPDIR first, then fall back to a temp dir under the pipeline
+# state dir (same volume as the pipeline state, always writable when
+# the pipeline runs). Result in $CI_MKTEMP_DIR (not stdout — the
+# function must be called DIRECTLY, never inside $(...): on the
+# fallback path it also redirects this process's TMPDIR to the state
+# dir for the rest of the stage, and an export inside a command
+# substitution is lost with the subshell. The redirect is needed
+# because git itself needs a working TMPDIR — verify-tag creates temp
+# files there and fails with "could not create temporary file"
+# otherwise, proven 2026-11-28 — and so do the later stages' bare
+# `mktemp` calls). Returns 1 when neither location works, and the
+# caller must fail closed on that.
+CI_MKTEMP_DIR=""
+ci_mktemp_dir() {
+  local d
+  d=$(mktemp -d 2>/dev/null) && { CI_MKTEMP_DIR="$d"; return 0; }
+  mkdir -p "$STATE/tmp" 2>/dev/null || return 1
+  d=$(TMPDIR="$STATE/tmp" mktemp -d 2>/dev/null) || return 1
+  export TMPDIR="$STATE/tmp"
+  CI_MKTEMP_DIR="$d"
+  return 0
+}
+# fail_on_multiple_head_tags (Wave 1, L10): more than one tag on HEAD
+# is ambiguous for release — `git describe --tags --exact-match HEAD`
+# returns the first-created, so a release would silently cover only
+# one of them while tag-verify verifies both and the loop records both.
+# Fail the run with a clear message instead; one tag per commit.
+fail_on_multiple_head_tags() {
+  local tags n
+  tags=$(git -C "$WT" tag --points-at HEAD | sort)
+  [ -z "$tags" ] && return 0
+  n=$(printf '%s\n' "$tags" | wc -l)
+  if [ "$n" -gt 1 ]; then
+    ci_say "release-tag: $n tags point at HEAD ($(printf '%s' "$tags" | tr '\n' ' ')); refusing — one tag per commit, so a release is never silently cut for only the first-created tag"
+    return 1
+  fi
+  return 0
+}
 # Tag-signature verification (Wave 6C). Runs ONLY when HEAD carries a
 # tag (one or more) and SKIPS cleanly on untagged commits. Every tag
 # pointing at HEAD must carry a valid signature from the
 # operator-pinned key ($TAG_SIGNING_KEY, ops-side, never in the repo):
-# the pinned public key is imported into a throwaway GNUPGHOME, its
-# fingerprint is derived from the key itself (so there is no second
-# fingerprint file to drift), and `git verify-tag --raw` must report
-# VALIDSIG for exactly that fingerprint, with no BADSIG / EXPKEYSIG /
-# REVKEYSIG / NO_PUBKEY line. Trust is not consulted — the pin is the
+# the pinned public key is imported into a throwaway GNUPGHOME, the
+# fingerprints of its signing-capable keys are derived from the key
+# itself (so there is no second fingerprint file to drift), and
+# `git verify-tag --raw` must report VALIDSIG for one of those
+# fingerprints, with no BADSIG / EXPKEYSIG / REVKEYSIG / NO_PUBKEY
+# line. More than one tag on HEAD fails the run (Wave 1 L10): a
+# release is cut for exactly one tag. A repeated tag-verify failure
+# is distinguishable in the run record: failed_stage=tag-verify in
+# status.json/history.jsonl plus a `tag-verify: FAILED class=<class>
+# tag=<tag>` line in the run log (Wave 1 L11). Trust is not consulted — the pin is the
 # exact key, not a trust chain. Fails closed: an unsigned tag, a tag
 # signed by any other key, and a tagged HEAD with no pinned key
 # configured all fail the run BEFORE any build or publish, so a
@@ -370,49 +418,79 @@ do_version_guard() {
 # no signature and fail here by design — releases are cut with
 # `git tag -s` (see ci/README.md "Signed tags").
 do_tag_verify() {
-  local tags tag key_fpr tmp_gnupg verify_out
+  local tags tag key_fprs matched_fpr tmp_gnupg verify_out tag_count fpr
   tags=$(git -C "$WT" tag --points-at HEAD | sort)
   if [ -z "$tags" ]; then
     ci_say "tag-verify: HEAD has no tag; nothing to verify"
     return 0
   fi
+  # Wave 1 L10: more than one tag on HEAD is ambiguous for release.
+  tag_count=$(printf '%s\n' "$tags" | wc -l)
+  if [ "$tag_count" -gt 1 ]; then
+    ci_say "tag-verify: FAILED class=multiple-tags tags=[$(printf '%s' "$tags" | tr '\n' ' ')]"
+    ci_say "tag-verify: $tag_count tags point at HEAD; refusing — one tag per commit (see release-tag)"
+    return 1
+  fi
   if [ ! -s "$TAG_SIGNING_KEY" ]; then
+    ci_say "tag-verify: FAILED class=no-pinned-key tag=$(printf '%s' "$tags" | tr '\n' ' ')"
     ci_say "tag-verify: HEAD is tagged but no pinned operator key at $TAG_SIGNING_KEY — tags cannot be verified until an operator key is pinned; refusing"
     return 1
   fi
-  tmp_gnupg=$(mktemp -d)
+  ci_mktemp_dir || { ci_say "tag-verify: FAILED class=mktemp-failed"; ci_say "tag-verify: mktemp failed (both the ambient TMPDIR and the state-dir fallback); refusing rather than falling back to the operator's real ~/.gnupg"; return 1; }
+  tmp_gnupg="$CI_MKTEMP_DIR"
   chmod 700 "$tmp_gnupg"
   if ! GNUPGHOME="$tmp_gnupg" gpg --batch --quiet --import "$TAG_SIGNING_KEY" 2>/dev/null; then
+    ci_say "tag-verify: FAILED class=key-import-failed key=$TAG_SIGNING_KEY"
     ci_say "tag-verify: could not import pinned key at $TAG_SIGNING_KEY"
     rm -rf "$tmp_gnupg"
     return 1
   fi
-  key_fpr=$(GNUPGHOME="$tmp_gnupg" gpg --batch --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
-  case "$key_fpr" in
-    ''|*[!0-9A-F]*)
-      ci_say "tag-verify: could not derive a fingerprint from the pinned key at $TAG_SIGNING_KEY"
+  # Wave 1 L12: match VALIDSIG against the fingerprint of every
+  # signing-capable key in the pinned key (primary + signing subkeys),
+  # not the first `fpr:` line. The old first-fpr read works only while
+  # the primary is the sole signer; if the key ever gains a signing
+  # subkey, VALIDSIG carries the subkey fingerprint and legitimate
+  # tags would fail. Capabilities are field 12 of the --with-colons
+  # pub/sub record (`s` = signing); encryption-only subkeys are
+  # excluded. Probed 2026-11-28: primary `scESC`, signing sub `s`,
+  # encryption sub `e` — the awk collects exactly the first two.
+  key_fprs=$(GNUPGHOME="$tmp_gnupg" gpg --batch --with-colons --list-keys 2>/dev/null | awk -F: '
+    /^(pub|sub):/ { signing = ($12 ~ /s/) }
+    /^fpr:/ && signing { print $10 }
+  ')
+  case "$key_fprs" in
+    ''|*[!0-9A-F[:space:]]*)
+      ci_say "tag-verify: FAILED class=no-fingerprint key=$TAG_SIGNING_KEY"
+      ci_say "tag-verify: could not derive a signing fingerprint from the pinned key at $TAG_SIGNING_KEY"
       rm -rf "$tmp_gnupg"
       return 1
       ;;
   esac
-  ci_say "tag-verify: pinned key fingerprint $key_fpr"
+  ci_say "tag-verify: pinned key signing fingerprints: $(printf '%s' "$key_fprs" | tr '\n' ' ')"
   for tag in $tags; do
     verify_out=$(GNUPGHOME="$tmp_gnupg" git -C "$WT" verify-tag --raw "$tag" 2>&1) || {
+      ci_say "tag-verify: FAILED class=no-valid-signature tag=$tag"
       ci_say "tag-verify: tag $tag has no valid signature (git verify-tag failed); refusing"
       rm -rf "$tmp_gnupg"
       return 1
     }
     if printf '%s\n' "$verify_out" | grep -q -e BADSIG -e EXPKEYSIG -e REVKEYSIG -e NO_PUBKEY; then
+      ci_say "tag-verify: FAILED class=bad-signature tag=$tag"
       ci_say "tag-verify: tag $tag signature is bad/expired/revoked/unverifiable; refusing"
       rm -rf "$tmp_gnupg"
       return 1
     fi
-    if ! printf '%s\n' "$verify_out" | grep -q "VALIDSIG $key_fpr"; then
-      ci_say "tag-verify: tag $tag is not signed by the pinned key $key_fpr; refusing"
+    matched_fpr=""
+    for fpr in $key_fprs; do
+      if printf '%s\n' "$verify_out" | grep -q "VALIDSIG $fpr"; then matched_fpr="$fpr"; break; fi
+    done
+    if [ -z "$matched_fpr" ]; then
+      ci_say "tag-verify: FAILED class=wrong-key tag=$tag fingerprints=[$(printf '%s' "$key_fprs" | tr '\n' ' ')]"
+      ci_say "tag-verify: tag $tag is not signed by the pinned key; refusing"
       rm -rf "$tmp_gnupg"
       return 1
     fi
-    ci_say "tag-verify: tag $tag signature valid for pinned key $key_fpr"
+    ci_say "tag-verify: tag $tag signature valid for pinned key $matched_fpr"
   done
   rm -rf "$tmp_gnupg"
   return 0
@@ -662,6 +740,7 @@ do_signed_release() {
     SIGNED_RELEASE=skipped
     return 0
   fi
+  fail_on_multiple_head_tags || return 1
   ci_say "signed-release: HEAD tagged $tag; building signed release"
   [ -f "$KEYSTORE_PROPS" ] || { ci_say "signed-release: key.properties missing at $KEYSTORE_PROPS"; return 1; }
   [ -f "$BUNDLETOOL_JAR" ] || { ci_say "signed-release: bundletool jar missing at $BUNDLETOOL_JAR"; return 1; }
@@ -705,6 +784,56 @@ gh_repo_for() { # worktree -> owner/repo derived from origin URL
   case "$repo" in */*) echo "$repo" ;; *) echo "" ;; esac
 }
 
+# github_release_assets_match (Wave 1, H7): 0 when the existing
+# GitHub release for $1 carries assets byte-identical to this run's
+# published artifacts (sha256 of each downloaded asset against the
+# local published file and against both the downloaded and the local
+# .sha256 sidecars); 1 otherwise. A match means the release IS this
+# run's publish — e.g. a retry after post-publish-verify failed, or a
+# kill between publish and recording — so the stage can skip instead
+# of wedging every retry forever. Any mismatch fails closed: the
+# release belongs to a different run and must be handled by hand.
+github_release_assets_match() { # tag repo
+  local tag=$1 repo=$2 tmp asset sidecar local_file dl_sha side_sha local_sha dl_side local_side
+  ci_mktemp_dir || { ci_say "github-release: mktemp failed; cannot compare existing release assets; refusing"; return 1; }
+  tmp="$CI_MKTEMP_DIR"
+  if ! gh release download "$tag" --repo "$repo" --dir "$tmp" >"$tmp/download.log" 2>&1; then
+    ci_say "github-release: could not download existing release $tag for comparison (see $tmp/download.log); refusing"
+    rm -rf "$tmp"; return 1
+  fi
+  for asset in longtable-release.aab longtable-release.apk; do
+    sidecar="$asset.sha256"
+    [ -f "$tmp/$asset" ] || { ci_say "github-release: existing release $tag is missing asset $asset; refusing"; rm -rf "$tmp"; return 1; }
+    [ -f "$tmp/$sidecar" ] || { ci_say "github-release: existing release $tag is missing sidecar $sidecar; refusing"; rm -rf "$tmp"; return 1; }
+    dl_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
+    side_sha=$(awk '{print $1}' "$tmp/$sidecar")
+    if [ "$dl_sha" != "$side_sha" ]; then
+      ci_say "github-release: existing release $tag asset $asset does not match its downloaded sidecar; refusing"
+      rm -rf "$tmp"; return 1
+    fi
+    case "$asset" in
+      longtable-release.aab) local_file="$PUBLISH_AAB" ;;
+      longtable-release.apk) local_file="$PUBLISH_RELEASE_APK" ;;
+    esac
+    local_sha=$(sha256sum "$local_file" | cut -d' ' -f1)
+    if [ "$dl_sha" != "$local_sha" ]; then
+      ci_say "github-release: existing release $tag asset $asset differs from this run's published file; refusing"
+      rm -rf "$tmp"; return 1
+    fi
+    # The downloaded sidecar must also agree with this run's sidecar:
+    # a matching binary with a stale sidecar is still a different
+    # publish.
+    dl_side=$(awk '{print $1}' "$tmp/$sidecar")
+    local_side=$(awk '{print $1}' "$local_file.sha256")
+    if [ "$dl_side" != "$local_side" ]; then
+      ci_say "github-release: existing release $tag sidecar $sidecar differs from this run's sidecar; refusing"
+      rm -rf "$tmp"; return 1
+    fi
+  done
+  rm -rf "$tmp"
+  return 0
+}
+
 # A5: GitHub Release publisher. Runs AFTER publish, so the assets it
 # uploads are the already-published, verified signed artifacts (AAB +
 # release APK + .sha256 sidecars) -- never worktree files directly.
@@ -712,9 +841,14 @@ gh_repo_for() { # worktree -> owner/repo derived from origin URL
 # SIGNED_RELEASE=published (which implies HEAD carries an exact tag);
 # otherwise it skips cleanly and records "skipped". Changelog is the
 # git log since the previous tag (full history when this is the first
-# tag). Fail-closed: if a release for the tag already exists, the
-# stage FAILS -- never force-delete or overwrite an existing release;
-# re-publishing a tag is a human call.
+# tag). Idempotent (Wave 1, H7): if a release for the tag already
+# exists AND its assets are byte-identical to this run's published
+# artifacts, the stage SKIPS with GITHUB_RELEASE=published (so
+# post-publish-verify still re-proves the download) instead of failing
+# — that is the retry path after a post-publish-verify failure or a
+# kill between publish and recording. If the existing release's assets
+# DIFFER, the stage FAILS — never force-delete or overwrite an existing
+# release; re-publishing a tag is a human call.
 do_github_release() {
   local tag repo notes prev
   if [ "$SIGNED_RELEASE" != published ]; then
@@ -724,6 +858,7 @@ do_github_release() {
   fi
   tag=$(git -C "$WT" describe --tags --exact-match HEAD 2>/dev/null || true)
   [ -n "$tag" ] || { ci_say "github-release: signed_release=published but HEAD has no exact tag; refusing"; return 1; }
+  fail_on_multiple_head_tags || return 1
   [ -f "$PUBLISH_AAB" ] || { ci_say "github-release: published AAB missing at $PUBLISH_AAB"; return 1; }
   [ -f "$PUBLISH_RELEASE_APK" ] || { ci_say "github-release: published release APK missing at $PUBLISH_RELEASE_APK"; return 1; }
   [ -f "$PUBLISH_AAB.sha256" ] || { ci_say "github-release: AAB checksum sidecar missing at $PUBLISH_AAB.sha256"; return 1; }
@@ -732,7 +867,12 @@ do_github_release() {
   repo=$(gh_repo_for "$WT")
   [ -n "$repo" ] || { ci_say "github-release: could not derive owner/repo from origin"; return 1; }
   if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-    ci_say "github-release: release $tag already exists on $repo; refusing to overwrite (delete it by hand if a re-publish is intended)"
+    if github_release_assets_match "$tag" "$repo"; then
+      ci_say "github-release: release $tag already exists on $repo with assets identical to this run's published artifacts; skipping (idempotent — this run's publish already landed)"
+      GITHUB_RELEASE=published
+      return 0
+    fi
+    ci_say "github-release: release $tag already exists on $repo with DIFFERENT assets; refusing to overwrite (delete it by hand if a re-publish is intended)"
     return 1
   fi
   notes=$(mktemp)
@@ -855,10 +995,12 @@ do_post_publish_verify() {
   fi
   tag=$(git -C "$WT" describe --tags --exact-match HEAD 2>/dev/null || true)
   [ -n "$tag" ] || { ci_say "post-publish-verify: github_release=published but HEAD has no exact tag; refusing"; return 1; }
+  fail_on_multiple_head_tags || return 1
   command -v gh >/dev/null 2>&1 || { ci_say "post-publish-verify: gh CLI not found"; return 1; }
   repo=$(gh_repo_for "$WT")
   [ -n "$repo" ] || { ci_say "post-publish-verify: could not derive owner/repo from origin"; return 1; }
-  tmp=$(mktemp -d)
+  ci_mktemp_dir || { ci_say "post-publish-verify: mktemp failed (both the ambient TMPDIR and the state-dir fallback); refusing"; return 1; }
+  tmp="$CI_MKTEMP_DIR"
   for attempt in 1 2 3; do
     if gh release download "$tag" --repo "$repo" --dir "$tmp" >"$tmp/download.log" 2>&1; then
       break
@@ -993,26 +1135,35 @@ run_one() {
 # a failure, so the next trigger (path unit / timer) retries the same
 # commit; on success it loops to catch up if HEAD moved meanwhile.
 # Residual: a kill mid-run still re-runs the whole run (no per-stage
-# checkpointing); the publish stages are idempotent (atomic copies,
-# github-release refuses to overwrite), so the duplicate is wasted
-# time, not a double publish. The shared lib is intentionally NOT
+# checkpointing); the publish stages are idempotent (atomic copies;
+# github-release skips when the existing release's assets match this
+# run's, and refuses on mismatch — Wave 1 H7), so the duplicate is
+# wasted time, not a double publish. The shared lib is intentionally NOT
 # changed here — it serves other projects; its ci_main_loop keeps its
 # old contract.
 #
-# Tag tracking (Wave 6C): tagging an already-processed commit used to
-# never trigger a release — the loop only compared HEAD against
-# last-processed, and the tag changed neither. The loop now also
-# compares the sorted set of tags pointing at HEAD against
-# last-processed-tags (one tag per line; a missing file means "no tags
-# recorded", which is the state for every run before this change and
-# for every untagged HEAD). A re-run happens when HEAD moved OR when
-# the HEAD tag set is non-empty and differs from the recorded set, so
-# a tag added to an already-processed commit re-runs the pipeline and
-# the signed-release / github-release stages see the tag. The tag set
-# is recorded ONLY on a successful run, next to last-processed, so a
+# Tag tracking (Wave 6C, object hashes Wave 1 L-NEW-8): tagging an
+# already-processed commit used to never trigger a release — the loop
+# only compared HEAD against last-processed, and the tag changed
+# neither. The loop now also compares the sorted set of tags pointing
+# at HEAD against last-processed-tags (one `name object-hash` line per
+# tag; a missing file means "no tags recorded", which is the state for
+# every run before this change and for every untagged HEAD). Recording
+# the tag OBJECT hash (not just the name) means a tag REPLACED by a
+# different object of the same name — e.g. a signed tag swapped for
+# an unsigned one — changes the recorded set and re-runs the pipeline,
+# so the replacement is re-verified by tag-verify instead of silently
+# never running. A re-run happens when HEAD moved OR when the HEAD tag
+# set is non-empty and differs from the recorded set, so a tag added
+# to an already-processed commit re-runs the pipeline and the
+# signed-release / github-release stages see the tag. The tag set is
+# recorded ONLY on a successful run, next to last-processed, so a
 # failed tagged run retries on the next trigger like a failed commit
 # run. A tag DELETED from HEAD does not re-trigger (an empty tag set
 # never forces a run); a second tag added to the same commit does.
+# Upgrade note: the pre-Wave-1 file held bare tag names, so the first
+# loop after this lands sees a format change and re-runs once — that
+# run re-verifies the tags under the new code, which is the safe side.
 # The longtable-ci-tag.path unit fires the service within seconds of
 # a tag change, and the 10-minute timer is the backstop if the path
 # unit ever misses one.
@@ -1021,9 +1172,29 @@ lt_main_loop() {
   local target processed branch tags_now tags_processed
   branch=${CI_BRANCH:-main}
   while :; do
+    # Wave 1 M17: tags pushed from another clone are invisible to the
+    # local refs until fetched — the loop used to resolve the target
+    # and tag set from local refs only, so a foreign tag never fired a
+    # run. Fetch before resolving. A failed fetch is logged and the
+    # loop continues with local refs (the 10-minute timer retries);
+    # failing the whole loop on a transient network blip would wedge
+    # local-only releases. No --prune: locally-created release tags
+    # may not be pushed yet, and pruning could delete the very tag a
+    # run is about to release. Note the fetch updates local TAG refs
+    # directly (tags are not remote-tracking), which is what makes
+    # foreign tags visible; new COMMITS still reach the checkout only
+    # by a local pull — the path unit watches local main. Bounded with
+    # `timeout 120` and GIT_TERMINAL_PROMPT=0 so a hung or
+    # credential-prompting fetch fails fast instead of holding the
+    # pipeline lock.
+    GIT_TERMINAL_PROMPT=0 timeout 120 git -C "$CI_REPO" fetch origin main --tags >/dev/null 2>&1 || ci_say "lt_main_loop: git fetch origin main --tags failed; continuing with local refs (next trigger retries the fetch)"
     target=$(git -C "$CI_REPO" rev-parse "$branch")
     processed=$(cat "$CI_STATE_DIR/last-processed" 2>/dev/null || echo "")
-    tags_now=$(git -C "$CI_REPO" tag --points-at "$target" | sort)
+    tags_now=$(git -C "$CI_REPO" tag --points-at "$target" | sort | while read -r t; do
+      [ -n "$t" ] || continue
+      obj=$(git -C "$CI_REPO" rev-parse "$t" 2>/dev/null) || obj="UNKNOWN"
+      printf '%s %s\n' "$t" "$obj"
+    done)
     tags_processed=$(cat "$CI_STATE_DIR/last-processed-tags" 2>/dev/null || echo "")
     if [ "$target" = "$processed" ] && { [ -z "$tags_now" ] || [ "$tags_now" = "$tags_processed" ]; }; then
       ci_say "$branch @ $target already processed; nothing to do"

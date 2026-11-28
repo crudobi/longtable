@@ -74,17 +74,17 @@ lt_main_loop stub_run
 if [ "$(run_count)" = 0 ]; then pass "T1 processed untagged HEAD does not re-run (missing tag-state file)"; else fail "T1 expected 0 runs, got $(run_count)"; fi
 
 # T2: one tag added to the already-processed HEAD -> exactly one run,
-# and the tag is recorded; a second loop call does not re-run.
+# and the tag is recorded WITH its object hash; a second loop call does not re-run.
 git -C "$REPO" tag -a w6c-t1 -m "test tag one" "$TARGET"
 lt_main_loop stub_run
-if [ "$(run_count)" = 1 ] && grep -qx 'w6c-t1' "$STATE/last-processed-tags"; then pass "T2 tag on processed HEAD triggers one run and records the tag"; else fail "T2 expected 1 run + recorded w6c-t1, got $(run_count) runs, tag file: $(cat "$STATE/last-processed-tags" 2>/dev/null || echo MISSING)"; fi
+if [ "$(run_count)" = 1 ] && grep -qxF "w6c-t1 $(git -C "$REPO" rev-parse w6c-t1)" "$STATE/last-processed-tags"; then pass "T2 tag on processed HEAD triggers one run and records the tag + object hash"; else fail "T2 expected 1 run + recorded w6c-t1 with object hash, got $(run_count) runs, tag file: $(cat "$STATE/last-processed-tags" 2>/dev/null || echo MISSING)"; fi
 lt_main_loop stub_run
 if [ "$(run_count)" = 1 ]; then pass "T2b recorded tag does not re-trigger"; else fail "T2b expected still 1 run, got $(run_count)"; fi
 
 # T3: a second tag on the same HEAD -> one more run, both recorded.
 git -C "$REPO" tag -a w6c-t2 -m "test tag two" "$TARGET"
 lt_main_loop stub_run
-if [ "$(run_count)" = 2 ] && grep -qx 'w6c-t1' "$STATE/last-processed-tags" && grep -qx 'w6c-t2' "$STATE/last-processed-tags"; then pass "T3 second tag on same HEAD triggers one more run, both recorded"; else fail "T3 expected 2 runs + both tags recorded, got $(run_count) runs"; fi
+if [ "$(run_count)" = 2 ] && grep -qxF "w6c-t1 $(git -C "$REPO" rev-parse w6c-t1)" "$STATE/last-processed-tags" && grep -qxF "w6c-t2 $(git -C "$REPO" rev-parse w6c-t2)" "$STATE/last-processed-tags"; then pass "T3 second tag on same HEAD triggers one more run, both recorded with object hashes"; else fail "T3 expected 2 runs + both tags recorded, got $(run_count) runs"; fi
 
 # T4: both tags deleted -> no run (deletion never forces a re-run).
 git -C "$REPO" tag -d w6c-t1 w6c-t2 >/dev/null
@@ -95,10 +95,10 @@ if [ "$(run_count)" = 2 ]; then pass "T4 tag deletion does not re-trigger"; else
 git -C "$REPO" tag -a w6c-t3 -m "test tag three" "$TARGET"
 STUB_RC=1
 lt_main_loop stub_run
-if [ "$(run_count)" = 3 ] && ! grep -qx 'w6c-t3' "$STATE/last-processed-tags" 2>/dev/null; then pass "T5 failed tagged run leaves the tag unrecorded"; else fail "T5 expected 3 runs + w6c-t3 unrecorded, got $(run_count) runs"; fi
+if [ "$(run_count)" = 3 ] && ! grep -q '^w6c-t3 ' "$STATE/last-processed-tags" 2>/dev/null; then pass "T5 failed tagged run leaves the tag unrecorded"; else fail "T5 expected 3 runs + w6c-t3 unrecorded, got $(run_count) runs"; fi
 STUB_RC=0
 lt_main_loop stub_run
-if [ "$(run_count)" = 4 ] && grep -qx 'w6c-t3' "$STATE/last-processed-tags"; then pass "T5b retry after failure runs once and records the tag"; else fail "T5b expected 4 runs + w6c-t3 recorded, got $(run_count) runs"; fi
+if [ "$(run_count)" = 4 ] && grep -qxF "w6c-t3 $(git -C "$REPO" rev-parse w6c-t3)" "$STATE/last-processed-tags"; then pass "T5b retry after failure runs once and records the tag"; else fail "T5b expected 4 runs + w6c-t3 recorded, got $(run_count) runs"; fi
 git -C "$REPO" tag -d w6c-t3 >/dev/null
 
 # --- do_tag_verify ---------------------------------------------------------
@@ -154,6 +154,140 @@ git -C "$REPO" tag w6c-light "$TARGET"
 rc=0; do_tag_verify >/dev/null 2>&1 || rc=$?
 if [ "$rc" != 0 ]; then pass "T10 lightweight tag fails closed"; else fail "T10 expected tag-verify failure for lightweight tag, got rc=0"; fi
 git -C "$REPO" tag -d w6c-light >/dev/null
+
+# --- Wave 1: tag object hashes (L-NEW-8) -----------------------------------
+# T11: same tag NAME, different tag OBJECT (deleted + re-created with a
+# different message) -> the loop re-runs and records the NEW hash. This
+# is the replaced-tag case: a signed tag swapped for an unsigned one of
+# the same name must re-trigger verification instead of comparing equal
+# on names alone. The replacement message differs from T5's on purpose:
+# the tag object hash must differ by CONTENT, not just by timestamp —
+# the first version of this test used the same message and the two
+# creations landed in the same second, producing an identical object.
+git -C "$REPO" tag -a w6c-t3 -m "test tag three, replaced" "$TARGET"
+lt_main_loop stub_run
+if [ "$(run_count)" = 5 ] && grep -qxF "w6c-t3 $(git -C "$REPO" rev-parse w6c-t3)" "$STATE/last-processed-tags"; then pass "T11 replaced tag object (same name, new hash) triggers a re-run and records the new hash"; else fail "T11 expected 5 runs + new w6c-t3 hash recorded, got $(run_count) runs, file: $(cat "$STATE/last-processed-tags" 2>/dev/null || echo MISSING)"; fi
+git -C "$REPO" tag -d w6c-t3 >/dev/null
+
+# --- Wave 1: multiple tags on HEAD (L10) -----------------------------------
+# T12: two tags on HEAD -> do_tag_verify fails closed with the
+# multiple-tags message (both tags are signed by the pinned key, so
+# only the count fails them).
+export GNUPGHOME="$T/gnupg-test"
+git -C "$REPO" -c user.signingkey="$FPR" tag -s w6c-multi-a -m "multi a" "$TARGET"
+git -C "$REPO" -c user.signingkey="$FPR" tag -s w6c-multi-b -m "multi b" "$TARGET"
+out=""; rc=0; out=$(do_tag_verify 2>&1) || rc=$?
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "multiple-tags"; then pass "T12 two tags on HEAD fail tag-verify with the multiple-tags message"; else fail "T12 expected tag-verify failure for two tags on HEAD, got rc=$rc out: $out"; fi
+git -C "$REPO" tag -d w6c-multi-a w6c-multi-b >/dev/null
+
+# --- Wave 1: mktemp failure paths (L-NEW-7) --------------------------------
+# The tag must be present + signed (else tag-verify skips before
+# touching mktemp).
+git -C "$REPO" -c user.signingkey="$FPR" tag -s w6c-mktemp -m "mktemp test tag" "$TARGET"
+# T13a: ambient TMPDIR unusable -> state-dir fallback rescues the run.
+out=""; rc=0; out=$(TMPDIR="$T/no-such-tmpdir" do_tag_verify 2>&1) || rc=$?
+if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q "signature valid for pinned key $FPR"; then pass "T13a tag-verify succeeds via the state-dir TMPDIR fallback when the ambient TMPDIR is unusable"; else fail "T13a expected tag-verify success via fallback, got rc=$rc out: $out"; fi
+# T13b: BOTH mktemp locations broken -> fail closed, never verify.
+# (With the old code this returned 0: empty GNUPGHOME silently fell
+# back to the operator's real ~/.gnupg and verification proceeded.)
+rm -rf "$STATE/tmp" && touch "$STATE/tmp"
+out=""; rc=0; out=$(TMPDIR="$T/no-such-tmpdir" do_tag_verify 2>&1) || rc=$?
+rm -f "$STATE/tmp"
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "mktemp failed" && ! printf '%s\n' "$out" | grep -q "signature valid"; then pass "T13b tag-verify fails closed when mktemp fails everywhere (no silent fallback to ~/.gnupg)"; else fail "T13b expected fail-closed mktemp failure, got rc=$rc out: $out"; fi
+git -C "$REPO" tag -d w6c-mktemp >/dev/null
+
+# --- Wave 1: github-release idempotent skip (H7) ---------------------------
+# Stub `gh` against a local fake release store; nothing here touches
+# the network or the real repo. NOTE: the origin remote is added here
+# (after the lt_main_loop tests) so the earlier fetch-failure fallback
+# tests are unaffected.
+GH_REMOTE=$T/gh-remote
+mkdir -p "$GH_REMOTE"
+gh() {
+  if [ "$1" = release ] && [ "$2" = view ]; then
+    [ -d "$GH_REMOTE/$3" ]
+  elif [ "$1" = release ] && [ "$2" = download ]; then
+    local tag=$3 dir=""
+    shift 3
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dir) dir=$2; shift 2 ;;
+        --repo) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -d "$GH_REMOTE/$tag" ] || return 1
+    cp "$GH_REMOTE/$tag/"* "$dir/" 2>/dev/null
+  else
+    return 1
+  fi
+}
+git -C "$REPO" remote add origin https://github.com/crudobi/longtable.git
+mkdir -p "$(dirname "$PUBLISH_AAB")"
+printf 'fake-aab-bytes-v1\n' > "$PUBLISH_AAB"
+printf 'fake-apk-bytes-v1\n' > "$PUBLISH_RELEASE_APK"
+(cd "$(dirname "$PUBLISH_AAB")" && sha256sum "$(basename "$PUBLISH_AAB")" > "$PUBLISH_AAB.sha256" && sha256sum "$(basename "$PUBLISH_RELEASE_APK")" > "$PUBLISH_RELEASE_APK.sha256")
+git -C "$REPO" tag -a w6c-rel -m "fake release tag" "$TARGET"
+
+# T14: existing release with MATCHING assets -> skip, exit 0,
+# GITHUB_RELEASE=published. (do_github_release runs in the parent
+# shell here, not a command substitution, so the variable is observable.)
+mkdir -p "$GH_REMOTE/w6c-rel"
+cp "$PUBLISH_AAB" "$PUBLISH_RELEASE_APK" "$PUBLISH_AAB.sha256" "$PUBLISH_RELEASE_APK.sha256" "$GH_REMOTE/w6c-rel/"
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" = 0 ] && [ "$GITHUB_RELEASE" = published ] && printf '%s\n' "$out" | grep -q "identical to this run's published artifacts"; then pass "T14 existing release with matching assets skips (exit 0, GITHUB_RELEASE=published)"; else fail "T14 expected idempotent skip, got rc=$rc github_release=$GITHUB_RELEASE out: $out"; fi
+
+# T15: existing release with MISMATCHED assets (binary differs from its
+# downloaded sidecar) -> fail closed.
+printf 'tampered-apk-bytes\n' > "$GH_REMOTE/w6c-rel/longtable-release.apk"
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "DIFFERENT assets"; then pass "T15 existing release with mismatched assets fails closed"; else fail "T15 expected failure on mismatched assets, got rc=$rc out: $out"; fi
+
+# T15b: remote binary + remote sidecar agree with each other but differ
+# from this run's published file -> fail closed (covers the
+# downloaded-vs-local comparison, not just the sidecar check).
+printf 'tampered-apk-bytes\n' > "$GH_REMOTE/w6c-rel/longtable-release.apk"
+(cd "$GH_REMOTE/w6c-rel" && sha256sum longtable-release.apk > longtable-release.apk.sha256)
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "DIFFERENT assets"; then pass "T15b existing release with self-consistent but different assets fails closed"; else fail "T15b expected failure on different assets, got rc=$rc out: $out"; fi
+
+# T15c: binaries match and the remote sidecar agrees with them, but the
+# LOCAL sidecar is stale -> fail closed (covers the downloaded-vs-local
+# sidecar comparison).
+cp "$PUBLISH_RELEASE_APK" "$GH_REMOTE/w6c-rel/longtable-release.apk"
+(cd "$GH_REMOTE/w6c-rel" && sha256sum longtable-release.apk > longtable-release.apk.sha256 && sha256sum longtable-release.aab > longtable-release.aab.sha256)
+printf '0000000000000000000000000000000000000000000000000000000000000000  longtable-release.apk\n' > "$PUBLISH_RELEASE_APK.sha256"
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+(cd "$(dirname "$PUBLISH_RELEASE_APK")" && sha256sum "$(basename "$PUBLISH_RELEASE_APK")" > "$PUBLISH_RELEASE_APK.sha256")
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "DIFFERENT assets"; then pass "T15c stale local sidecar fails closed even when the release assets match"; else fail "T15c expected failure on stale local sidecar, got rc=$rc out: $out"; fi
+git -C "$REPO" tag -d w6c-rel >/dev/null
+
+# --- Wave 1: signing-subkey fingerprint (L12) ------------------------------
+# Pinned key with a signing subkey; the tag is signed with the SUBKEY,
+# so VALIDSIG carries the subkey fingerprint — the old first-fpr read
+# would reject it.
+export GNUPGHOME="$T/gnupg-test3"
+mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+printf 'pinentry-mode loopback\n' > "$GNUPGHOME/gpg.conf"
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Wave1 Subkey <w1-sub@example.invalid>' ed25519 sign never >/dev/null 2>&1
+PRIM3=$(gpg --batch --with-colons --list-keys 'w1-sub@example.invalid' 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
+[ -n "$PRIM3" ] || { fail "T16 could not generate subkey test key"; exit 1; }
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-add-key "$PRIM3" ed25519 sign never >/dev/null 2>&1
+SUB3=$(gpg --batch --with-colons --list-keys 'w1-sub@example.invalid' 2>/dev/null | awk -F: '/^sub:/ {get=1; next} get && /^fpr:/ {print $10; exit}')
+[ -n "$SUB3" ] && [ "$SUB3" != "$PRIM3" ] || { fail "T16 could not derive a distinct signing subkey"; exit 1; }
+gpg --batch --armor --export "$PRIM3" > "$STATE/tag-signing-key.pub"
+git -C "$REPO" -c user.signingkey="$SUB3" tag -s w6c-subkey -m "subkey-signed test tag" "$TARGET"
+out=""; rc=0; out=$(do_tag_verify 2>&1) || rc=$?
+if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q "signature valid for pinned key $SUB3"; then pass "T16 tag signed by a signing subkey verifies (VALIDSIG $SUB3, primary $PRIM3)"; else fail "T16 expected tag-verify success for subkey signature, got rc=$rc out: $out"; fi
+git -C "$REPO" tag -d w6c-subkey >/dev/null
 
 echo "tag-trigger tests: $PASS_COUNT passed, $FAIL_COUNT failed"
 [ "$FAIL_COUNT" = 0 ]

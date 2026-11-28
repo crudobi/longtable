@@ -18,16 +18,20 @@
  */
 import { remote } from 'webdriverio'
 import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
 
 const ACTIVITY = 'kitchen.longtable.app.MainActivity'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitForWebview } from './wait-for-webview.mjs'
 // Host layout derives from this file's location (env LT_ROOT wins):
 // the repo is <LT_ROOT>/code/longtable.
 const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB = process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+const HUB_A_DIR = process.env.HUB_A_DIR ?? path.join(LT_ROOT, 'hubs/hub-a')
+const HUB_B_DIR = process.env.HUB_B_DIR ?? path.join(LT_ROOT, 'hubs/hub-b')
 
 const results = []
 function step(name, ok, detail = '') {
@@ -55,16 +59,20 @@ async function makeSession(udid) {
       'appium:noReset': true,
       'appium:autoLaunch': false,
       'appium:chromedriverAutodownload': true,
+      // Wave 1 H6: the guest-side join waits leave this driver idle
+      // for 120s; Appium's 60s default newCommandTimeout killed the
+      // session mid-wait (proof-friends carries 3 invalid-session
+      // occurrences all-time). 300s covers the longest pairing wait
+      // with margin.
+      'appium:newCommandTimeout': 300,
     },
   })
   await driver.execute('mobile: startActivity', {
     component: `kitchen.longtable.app/${ACTIVITY}`,
   })
-  await sleep(1500)
-  const contexts = await driver.getContexts()
-  const webview = contexts.find((c) => c.startsWith('WEBVIEW'))
-  if (!webview) throw new Error(`no webview context on ${udid}: ${contexts.join(',')}`)
-  await driver.switchContext(webview)
+  // Wave 1 M14: shared WebView poll (was a fixed 1500ms sleep + a
+  // single getContexts()). The helper switches into the WebView.
+  await waitForWebview(driver, 30000, udid)
   const el = await driver.$('[data-testid="new-recipe"]')
   await el.waitForExist({ timeout: 30000 })
   return driver
@@ -162,19 +170,87 @@ async function createInvite(driver) {
   return value
 }
 
-async function joinWith(driver, code) {
+// Wave 1 H6: a cheap command that resets Appium's newCommandTimeout
+// clock on a driver that is otherwise idle. Called ~every 30s on the
+// inviter while the guest-side join waits; a failed ping is logged,
+// never thrown — the join outcome is decided by the guest side.
+async function keepaliveTick(driver, label) {
+  try {
+    await driver.getContexts()
+  } catch (e) {
+    console.log(`keepalive: ping to idle driver ${label} failed (${e.message})`)
+  }
+}
+
+// Wave 1 H6: per-attempt signaling/TURN log capture — same shape as
+// proof-hubfail: bounded tails of each hub's hub.log + turn.log, so
+// they land in the per-attempt proof log run-fleet.sh already keeps.
+// Best-effort: a missing/unreadable log prints one line, never fails
+// the proof.
+function hubDataDir(hubDir) {
+  try {
+    const conf = JSON.parse(fs.readFileSync(path.join(hubDir, 'hub.conf.json'), 'utf8'))
+    return conf.dataDir
+      ? (path.isAbsolute(conf.dataDir) ? conf.dataDir : path.resolve(hubDir, conf.dataDir))
+      : path.join(hubDir, 'data')
+  } catch {
+    return path.join(hubDir, 'data')
+  }
+}
+
+function tailLines(file, maxLines, maxBytes = 8192) {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    const start = Math.max(0, size - maxBytes)
+    const buf = Buffer.alloc(size - start)
+    fs.readSync(fd, buf, 0, buf.length, start)
+    return buf.toString('utf8').trimEnd().split('\n').slice(-maxLines)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function snapshotHubLogs(label) {
+  for (const [name, dir] of [['hub-a', HUB_A_DIR], ['hub-b', HUB_B_DIR]]) {
+    const dataDir = hubDataDir(dir)
+    for (const file of ['hub.log', 'turn.log']) {
+      try {
+        const tail = tailLines(path.join(dataDir, file), 20)
+        console.log(`--- pairing-logs ${label} ${name}/${file} (last ${tail.length} lines) ---`)
+        for (const line of tail) console.log(`[${name}/${file}] ${line}`)
+      } catch (e) {
+        console.log(`--- pairing-logs ${label} ${name}/${file} unavailable (${e.message}) ---`)
+      }
+    }
+  }
+}
+
+async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
+  const t0 = Date.now()
   const area = await driver.$('[data-testid="friend-join-code"]')
   await area.setValue(code)
   await (await driver.$('[data-testid="friend-join-confirm"]')).click()
+  // The keepalive ping runs inside the guest-side poll callback, so it
+  // is sequential with the guest driver's commands — no concurrent
+  // commands on either session.
+  let lastPing = 0
   const ok = await waitFor(
     driver,
     async () => {
+      const now = Date.now()
+      if (idleDriver && now - lastPing > 30000) {
+        lastPing = now
+        await keepaliveTick(idleDriver, idleLabel)
+      }
       const items = await driver.$$('[data-testid="friend-item"]')
       return items.length >= 1
     },
     120000,
   )
-  if (!ok) throw new Error('pairing did not complete on the guest side')
+  const secs = ((Date.now() - t0) / 1000).toFixed(1)
+  if (!ok) throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
+  console.log(`pairing: guest join completed in ${secs}s`)
 }
 
 async function friendCount(driver) {
@@ -225,11 +301,16 @@ async function main() {
     await openFriends(A)
     await setName(A, 'Olga')
     const inviteAB = await createInvite(A)
+    console.log('pairing: A-B invite minted')
+    const pairingABT0 = Date.now()
+    snapshotHubLogs('before-join-AB')
     await openFriends(B)
     await setName(B, 'Fay')
-    await joinWith(B, inviteAB)
+    await joinWith(B, inviteAB, A, 'A')
     const aFriends1 = await waitFor(A, async () => (await friendCount(A)) >= 1, 60000)
     step('pairing: A and B are friends', !!aFriends1 && (await friendCount(B)) >= 1)
+    console.log(`pairing: A and B are friends (total ${((Date.now() - pairingABT0) / 1000).toFixed(1)}s)`)
+    snapshotHubLogs('after-pairing-AB')
 
     const aDid = await evalJs(A, 'window.__ltFriends.myDid()')
     const bDid = await evalJs(B, 'window.__ltFriends.myDid()')
@@ -242,11 +323,16 @@ async function main() {
     // ---- Pairing A<->C -------------------------------------------------
     await openFriends(A)
     const inviteAC = await createInvite(A)
+    console.log('pairing: A-C invite minted')
+    const pairingACT0 = Date.now()
+    snapshotHubLogs('before-join-AC')
     await openFriends(C)
     await setName(C, 'Gus')
-    await joinWith(C, inviteAC)
+    await joinWith(C, inviteAC, A, 'A')
     const aFriends2 = await waitFor(A, async () => (await friendCount(A)) >= 2, 60000)
     step('pairing: A and C are friends (A now has 2)', !!aFriends2)
+    console.log(`pairing: A and C are friends (total ${((Date.now() - pairingACT0) / 1000).toFixed(1)}s)`)
+    snapshotHubLogs('after-pairing-AC')
     await closeFriends(A)
     await closeFriends(C)
 

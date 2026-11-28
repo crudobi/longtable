@@ -23,12 +23,19 @@ processed (M2).
   already-processed commit re-runs the pipeline for the tag: the
   main loop (`lt_main_loop` in `ci/run-pipeline.sh`) records the
   sorted set of tags pointing at HEAD in
-  `last-processed-tags` (one tag per line, beside
+  `last-processed-tags` (one `name object-hash` line per tag, beside
   `last-processed`) and re-runs when that set is non-empty and
-  differs from the recorded set. A tag deleted from HEAD does not
+  differs from the recorded set. Recording the tag OBJECT hash (not
+  just the name) means a tag replaced by a different object of the
+  same name re-runs the pipeline, so the replacement is re-verified
+  instead of silently never running. A tag deleted from HEAD does not
   re-trigger; a second tag added to the same commit does. The tag
   set is recorded only on a successful run, so a failed tagged
   run retries on the next trigger like a failed commit run.
+  The loop also fetches `origin main --tags` before resolving the
+  target (Wave 1 M17), so a tag pushed from another clone is seen
+  without a manual fetch on the box; new commits still reach the
+  checkout only by a local pull.
 - `longtable-ci.timer` re-fires the service every 10 minutes as a
   fallback. The runner no-ops when `main` hasn't moved since the last
   processed commit, so the timer costs a few milliseconds when idle.
@@ -173,9 +180,14 @@ leaks into a build — and runs, in order:
     line fails the stage. Runs ONLY
     when the signed-release stage published this run and SKIPS
     cleanly (recorded as `github_release: "skipped"`) on
-    untagged commits — same gate as signed-release. Fails
-    closed if a release for the tag already exists; never
-    overwrites or deletes one.
+    untagged commits — same gate as signed-release. If a release for
+    the tag already exists AND its assets are byte-identical to this
+    run's published artifacts (sha256 against the local files and
+    both sidecars), the stage SKIPS with `github_release:
+    "published"` instead of failing — that is the retry path after a
+    `post-publish-verify` failure or a kill between publish and
+    recording (Wave 1 H7). If the existing release's assets DIFFER,
+    the stage fails closed; never overwrites or deletes one.
 22. `post-publish-verify` — re-downloads the GitHub Release assets
     (`gh release download`, retried 3x) and checks each downloaded
     file against its downloaded `.sha256` sidecar AND against the
@@ -220,11 +232,12 @@ sudo systemctl start longtable-ci.service
 
 After this change is installed, if HEAD already carries a tag whose
 release was cut by the old manual procedure, seed the tag state so
-the next tick does not re-run (and fail at `github-release`, which
-refuses to overwrite the existing release):
+the next tick does not re-run (and skip at `github-release` if the
+existing release's assets match this run's, or fail there if they
+differ):
 
 ```bash
-git -C <repo> tag --points-at HEAD | sort > <host root>/ops/longtable-ci/last-processed-tags
+git -C <repo> tag --points-at HEAD | sort | while read -r t; do echo "$t $(git -C <repo> rev-parse "$t")"; done > <host root>/ops/longtable-ci/last-processed-tags
 ```
 
 ## Signed tags
@@ -232,11 +245,22 @@ git -C <repo> tag --points-at HEAD | sort > <host root>/ops/longtable-ci/last-pr
 Releases require SIGNED tags. The `tag-verify` stage checks every
 tag pointing at HEAD against the operator-pinned public key in the
 ops CI dir (`$STATE/tag-signing-key.pub`, never in the repo): the
-key is imported into a throwaway GNUPGHOME, its fingerprint is
-derived from the key itself, and `git verify-tag --raw` must report
-`VALIDSIG` for exactly that fingerprint. Unsigned tags, tags
+key is imported into a throwaway GNUPGHOME, the fingerprints of its
+signing-capable keys (primary + any signing subkeys) are derived
+from the key itself, and `git verify-tag --raw` must report
+`VALIDSIG` for one of those fingerprints. Unsigned tags, tags
 signed by any other key, and tagged HEADs with no pinned key all
-fail the run before any build or publish. Tags v0.1.0–v0.2.2 were
+fail the run before any build or publish. One tag per commit: more
+than one tag pointing at HEAD fails the run (Wave 1 L10) — a release
+is cut for exactly one tag, never silently for only the
+first-created. A repeated tag-verify failure is distinguishable in
+the run record: `failed_stage: "tag-verify"` in status.json /
+history.jsonl, plus a `tag-verify: FAILED class=<class> tag=<tag>`
+line in the run log (Wave 1 L11) — e.g. `grep '"failed_stage":
+"tag-verify"' <host root>/ops/longtable-ci/history.jsonl` lists the
+runs that died there (a stray/unsigned tag on HEAD wedges the
+pipeline this way until the tag is removed; there is no alerting
+beyond the run record). Tags v0.1.0–v0.2.2 were
 annotated but unsigned; they point at old commits, so they do not
 trip the gate — but no future release can be cut from an unsigned
 tag.
@@ -261,7 +285,10 @@ public key (old tags stay verifiable in git history; only HEAD tags
 are checked per run). The proof harness
 `ci/test-tag-trigger.sh` covers the verifier with throwaway test
 keys: pass on a pinned-key signature, fail-closed on unsigned,
-wrong-key, lightweight, and missing-key cases.
+wrong-key, lightweight, and missing-key cases, plus multiple-tags,
+mktemp-failure, and subkey-signature cases, the tag-object-hash
+re-run, and the github-release idempotent skip/mismatch (stubbed
+`gh`).
 
 ## Hash-pinned scanner (H3)
 
@@ -386,8 +413,9 @@ All under the ops CI dir (`<host root>/ops/longtable-ci/`):
   version-guard stage, log path.
 - `history.jsonl` — one JSON line per run, append-only.
 - `last-processed` — the last successfully processed commit; beside
-  it, `last-processed-tags` (Wave 6C) — the sorted tags pointing at
-  that commit when it was processed, one per line.
+  it, `last-processed-tags` (Wave 6C; object hashes Wave 1) — the
+  sorted tags pointing at that commit when it was processed, one
+  `name object-hash` line per tag.
 - `tag-signing-key.pub` — the operator-pinned tag-signing public key
   (Wave 6C; see "Signed tags"). Pinned 2026-11-21.
 - `history-scan.json` — the latest nightly all-history scan (see

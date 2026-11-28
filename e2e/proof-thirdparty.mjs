@@ -29,6 +29,7 @@ import fs from 'node:fs'
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitForWebview } from './wait-for-webview.mjs'
 // Host layout derives from this file's location (env LT_ROOT wins):
 // the repo is <LT_ROOT>/code/longtable.
 const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -117,11 +118,9 @@ async function main() {
     await driver.execute('mobile: startActivity', {
       component: `kitchen.longtable.app/${ACTIVITY}`,
     })
-    await sleep(1500)
-    const contexts = await driver.getContexts()
-    const webview = contexts.find((c) => c.startsWith('WEBVIEW'))
-    if (!webview) throw new Error(`no webview context: ${contexts.join(',')}`)
-    await driver.switchContext(webview)
+    // Wave 1 M14: shared WebView poll (was a fixed 1500ms sleep + a
+    // single getContexts()). The helper switches into the WebView.
+    await waitForWebview(driver, 30000)
     const $ = (sel) => driver.$(sel)
     const evalJs = (script) => driver.executeScript('return eval(arguments[0])', [script])
 

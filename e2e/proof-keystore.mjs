@@ -34,6 +34,7 @@ import { createHash } from 'node:crypto'
 import sodium from 'libsodium-wrappers'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitForWebview } from './wait-for-webview.mjs'
 
 const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
@@ -129,11 +130,9 @@ async function newSession() {
     },
   })
   await driver.execute('mobile: startActivity', { component: `${PKG}/${ACTIVITY}` })
-  await sleep(1500)
-  const contexts = await driver.getContexts()
-  const webview = contexts.find((c) => String(c).toLowerCase().startsWith('webview'))
-  if (!webview) throw new Error(`no webview context: ${contexts.join(',')}`)
-  await driver.switchContext(webview)
+  // Wave 1 M14: shared WebView poll (was a fixed 1500ms sleep + a
+  // single getContexts()). The helper switches into the WebView.
+  await waitForWebview(driver, 30000)
   const el = await driver.$('[data-testid="new-recipe"]')
   await el.waitForExist({ timeout: 60000 })
 }

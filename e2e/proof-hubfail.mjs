@@ -26,6 +26,7 @@ import { remote } from 'webdriverio'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
+import { waitForWebview } from './wait-for-webview.mjs'
 
 const ACTIVITY = 'kitchen.longtable.app.MainActivity'
 import path from 'node:path'
@@ -135,25 +136,19 @@ async function makeSession(udid) {
       'appium:noReset': true,
       'appium:autoLaunch': false,
       'appium:chromedriverAutodownload': true,
+      // Wave 1 H6: the guest-side join waits leave this driver idle
+      // for 100s+; Appium's 60s default newCommandTimeout killed the
+      // session mid-wait (CI 2026-11-21: invalid session id at the
+      // first command after the wait, 9/9 runs). 300s covers the
+      // longest pairing wait with margin.
+      'appium:newCommandTimeout': 300,
     },
   })
   await driver.execute('mobile: startActivity', {
     component: `kitchen.longtable.app/${ACTIVITY}`,
   })
-  // After a reboot the WebView can take well over 1.5s to appear on a
-  // loaded box; a single getContexts() here killed the retry outright
-  // (CI fd72cad attempt 2: 8s, NATIVE_APP only). Poll up to 30s, the
-  // same budget the new-recipe wait below already uses.
-  let webview = null
-  let contexts = []
-  const deadline = Date.now() + 30000
-  while (!webview && Date.now() < deadline) {
-    contexts = await driver.getContexts()
-    webview = contexts.find((c) => c.startsWith('WEBVIEW'))
-    if (!webview) await sleep(1000)
-  }
-  if (!webview) throw new Error(`no webview context on ${udid}: ${contexts.join(',')}`)
-  await driver.switchContext(webview)
+  // Wave 1 M14: shared WebView poll (was an inline 30s loop here).
+  await waitForWebview(driver, 30000, udid)
   const el = await driver.$('[data-testid="new-recipe"]')
   await el.waitForExist({ timeout: 30000 })
   return driver
@@ -411,7 +406,67 @@ async function setCodeValue(driver, selector, text) {
   if (!ok2) throw new Error(`could not set ${selector} value`)
 }
 
-async function joinWith(driver, code) {
+// Wave 1 H6: a cheap command that resets Appium's newCommandTimeout
+// clock on a driver that is otherwise idle. Called ~every 30s on the
+// inviter while the guest-side join waits; a failed ping is logged,
+// never thrown — the join outcome is decided by the guest side.
+async function keepaliveTick(driver, label) {
+  try {
+    await driver.getContexts()
+  } catch (e) {
+    console.log(`keepalive: ping to idle driver ${label} failed (${e.message})`)
+  }
+}
+
+// Wave 1 H6: per-attempt signaling/TURN log capture. The hub
+// supervisor writes its stdout (signaling child included) to
+// <dataDir>/hub.log and turnserver to <dataDir>/turn.log; dataDir
+// comes from the hub's hub.conf.json, the same lookup readTurnPass
+// already does. Prints the bounded tail of each log with a header so
+// it lands in the per-attempt proof log run-fleet.sh already keeps.
+// Best-effort: a missing/unreadable log prints one line, never fails
+// the proof.
+function hubDataDir(hubDir) {
+  try {
+    const conf = JSON.parse(fs.readFileSync(path.join(hubDir, 'hub.conf.json'), 'utf8'))
+    return conf.dataDir
+      ? (path.isAbsolute(conf.dataDir) ? conf.dataDir : path.resolve(hubDir, conf.dataDir))
+      : path.join(hubDir, 'data')
+  } catch {
+    return path.join(hubDir, 'data')
+  }
+}
+
+function tailLines(file, maxLines, maxBytes = 8192) {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    const start = Math.max(0, size - maxBytes)
+    const buf = Buffer.alloc(size - start)
+    fs.readSync(fd, buf, 0, buf.length, start)
+    return buf.toString('utf8').trimEnd().split('\n').slice(-maxLines)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function snapshotHubLogs(label) {
+  for (const [name, dir] of [['hub-a', HUB_A_DIR], ['hub-b', HUB_B_DIR]]) {
+    const dataDir = hubDataDir(dir)
+    for (const file of ['hub.log', 'turn.log']) {
+      try {
+        const tail = tailLines(path.join(dataDir, file), 20)
+        console.log(`--- pairing-logs ${label} ${name}/${file} (last ${tail.length} lines) ---`)
+        for (const line of tail) console.log(`[${name}/${file}] ${line}`)
+      } catch (e) {
+        console.log(`--- pairing-logs ${label} ${name}/${file} unavailable (${e.message}) ---`)
+      }
+    }
+  }
+}
+
+async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
+  const t0 = Date.now()
   await setCodeValue(driver, '[data-testid="friend-join-code"]', code)
   const hasFriend = async () =>
     (await driver.$$('[data-testid="friend-item"]')).length >= 1 ? true : null
@@ -430,8 +485,21 @@ async function joinWith(driver, code) {
   // retried by main() with a FRESH invite, which restarts BOTH sides
   // with fresh 90s budgets. (The invite TTL is 24h, not 90s — the
   // 90s figure in the old comment was the runPairing timeout.)
-  const ok = await waitFor(driver, hasFriend, 100000)
-  if (!ok) throw new Error('pairing did not complete on the guest side')
+  // The keepalive ping runs inside the guest-side poll callback, so it
+  // is sequential with the guest driver's commands — no concurrent
+  // commands on either session.
+  let lastPing = 0
+  const ok = await waitFor(driver, async () => {
+    const now = Date.now()
+    if (idleDriver && now - lastPing > 30000) {
+      lastPing = now
+      await keepaliveTick(idleDriver, idleLabel)
+    }
+    return hasFriend()
+  }, 100000)
+  const secs = ((Date.now() - t0) / 1000).toFixed(1)
+  if (!ok) throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
+  console.log(`pairing: guest join completed in ${secs}s`)
 }
 
 async function friendCount(driver) {
@@ -560,6 +628,9 @@ async function main() {
     await openFriends(A)
     await setName(A, 'Olga')
     let invite = await createInvite(A)
+    console.log('pairing: attempt 1 invite minted')
+    const pairingT0 = Date.now()
+    snapshotHubLogs('before-join-1')
     const inviteObj = JSON.parse(invite)
     step(
       'pairing: invite payload carries hub A signaling',
@@ -579,14 +650,27 @@ async function main() {
     // no pairing is running) restarts BOTH sides with fresh budgets.
     // One retry only; a second failure is a real failure, not a flake.
     try {
-      await joinWith(B, invite)
+      await joinWith(B, invite, A, 'A')
     } catch (e) {
-      // Diagnostic only: booleans, never panel text — the panel can
-      // display the invite code itself (a pairing secret), which must
-      // never reach a log.
-      const panelText = await evalJs(A, 'document.querySelector(\'[data-testid="friends-panel"]\')?.textContent ?? ""')
-      const panelHints = { hasTimeout: panelText.includes('timed out'), hasPairing: panelText.toLowerCase().includes('pairing'), len: panelText.length }
-      console.log(`pairing: first join failed (${e.message}); A panel hints: ${JSON.stringify(panelHints)}; A friends=${await friendCount(A)}`)
+      // Log the original join error FIRST: the diagnostic below runs
+      // commands on the idle inviter, and if that session is dead the
+      // diagnostic itself throws and used to mask the real error
+      // (Wave 1 H6 — the intended `pairing: first join failed (…)` line
+      // never printed). The diagnostic is best-effort inside its own
+      // try/catch; the retry proceeds regardless.
+      const attemptSecs = ((Date.now() - pairingT0) / 1000).toFixed(1)
+      console.log(`pairing: attempt 1 join failed after ${attemptSecs}s (${e.message})`)
+      snapshotHubLogs('join-1-failed')
+      try {
+        // Diagnostic only: booleans, never panel text — the panel can
+        // display the invite code itself (a pairing secret), which must
+        // never reach a log.
+        const panelText = await evalJs(A, 'document.querySelector(\'[data-testid="friends-panel"]\')?.textContent ?? ""')
+        const panelHints = { hasTimeout: panelText.includes('timed out'), hasPairing: panelText.toLowerCase().includes('pairing'), len: panelText.length }
+        console.log(`pairing: A panel hints: ${JSON.stringify(panelHints)}; A friends=${await friendCount(A)}`)
+      } catch (diagErr) {
+        console.log(`pairing: A diagnostic unavailable after attempt 1 failed (${diagErr.message}); continuing to retry`)
+      }
       // Leave the stale invite screen first (close + reopen the panel)
       // so friend-show-invite renders again and createInvite mints a
       // FRESH invite — re-reading the code element while the old
@@ -594,11 +678,13 @@ async function main() {
       await closeFriends(A)
       await openFriends(A)
       invite = await createInvite(A)
-      console.log('pairing: retrying with a fresh invite')
-      await joinWith(B, invite)
+      console.log('pairing: attempt 2 invite minted; retrying with a fresh invite')
+      await joinWith(B, invite, A, 'A')
     }
     const aFriends = await waitFor(A, async () => (await friendCount(A)) >= 1, 60000)
     step('pairing: A and B are friends (via hub A)', !!aFriends && (await friendCount(B)) >= 1)
+    console.log(`pairing: A and B are friends (total ${((Date.now() - pairingT0) / 1000).toFixed(1)}s)`)
+    snapshotHubLogs('after-pairing')
     await closeFriends(A)
     await closeFriends(B)
 
