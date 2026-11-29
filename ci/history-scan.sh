@@ -48,12 +48,12 @@
 # OPS_CRED_LENS is 19/24/48/48, so the gate covers the current
 # testnet password.
 # EXCLUDED from the ops pass (2026-11-28, user decision 1a):
-# /store/muscle/ops/longtable-history-backup-20261015.bundle (the
-# pre-scrub git bundle, box-only by design) and
-# $STATE/work/history-scan-mirror (the scan's own git mirror) -- the
-# file-level ops scan must never read either. The mirror is still the
-# git repo for the --rev history pass above (fetch + git grep, output
-# class-only); the exclusion covers only the file-level ops pass.
+# longtable-history-backup-20261015.bundle (the pre-scrub git bundle,
+# box-only by design) and $STATE/work/history-scan-mirror (the scan's
+# own git mirror) -- the file-level ops scan must never read either.
+# The mirror is still the git repo for the --rev history pass above
+# (fetch + git grep, output class-only); the exclusion covers only
+# the file-level ops pass.
 # Reproduce: the ops invocation below carries both --exclude globs;
 # the standalone ops scan uses the same two globs (see ci/README.md).
 # A missing baseline is NEVER silently re-established: deleting the
