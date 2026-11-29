@@ -307,6 +307,14 @@ missing pin or a hash mismatch fails the run closed.
   `ci/privacy-patterns`, or `ci/privacy-allowlist`, and after every
   merge that touches them: the merge worker verifies the pin against
   the merged scanner (hash check) and re-pins if it differs.
+- **Freshness gate (N-F, Wave 6):** the pipeline's `scanner-fresh`
+  stage runs right after `checkout` and before `secret-scan`: it
+  compares the three pinned files byte for byte against the
+  worktree's `ci/` copies and FAILS the run when the pin lags, so a
+  scanner change that was never re-pinned can no longer silently
+  run the stale gate. The stage names the re-pin command in its
+  failure message (`ci/pin-scanner.sh --rev <hash>`, operator, by
+  hand, after reviewing the scanner diff).
 - The repo's `ci/` copy is only the source the operator pins FROM;
   it is never executed by the pipeline.
 
@@ -321,6 +329,17 @@ path gets the same exemptions as a repo-relative one. A scan
 without `--secrets` and without `STATE` set exits 2 (fail closed)
 unless `--generic-only` is passed explicitly — a generic-patterns-only
 scan is a deliberate, acknowledged reduction, not a silent default.
+
+Two more options (Wave 6): `--secrets-only` skips the generic-pattern
+pass (secrets literals only), and `--exclude GLOB` (repeatable) drops
+directory-mode files whose target-relative path matches the shell
+glob, from both passes — write the glob to match at any depth
+(`*turnserver.conf`, `*pds-data/*`); a glob starting `*/` only
+matches files below a directory. Both exist for the ops-dir pass
+below; `--exclude` applies in directory mode only, and `--rev` mode
+scans the whole tree. Generic greps use `-a` (N-L6): a binary file
+used to be skipped by the generic pass even when it held a PEM
+header after NUL bytes.
 
 ## Drift check + shared-lib pin (Sec L21)
 
@@ -463,6 +482,57 @@ first run) and fails only on NEW hits. Status is recorded in
 result means a new hit needs human review. The pinned scanner is
 the backstop against a commit that neuters the scanner in the
 worktree — the scan never executes the repo's own `ci/` copy.
+
+### Ops-dir scan (sec D3, Wave 6)
+
+The nightly run also scans the ops dir itself (`$STATE/..`), because
+the D3 leak was three stale TURN logs at 0644 in the ops dir —
+outside every repo/history gate. The three logs were deleted
+2026-11-28 (the only consumer of their literal was the logs
+themselves); the scan stops the next one.
+
+A full `--secrets` scan of the ops dir returns 10,760 hits in 1,714
+files (measured 2026-11-28), dominated by internal-path echoes in
+run logs — so a blanket generic gate over the ops dir cannot pass.
+The ops pass is therefore credential-literals only, plus a mode
+audit of the secret holders:
+
+- **Credential literals:** lines 2, 3, 7, 8 of `privacy-secrets`
+  (burned TURN credential, old testnet password, dev TURN password,
+  keystore password), derived at runtime and length-checked
+  (19/17/48/48) so a reordered secrets file, or a rotated
+  credential, fails closed (exit 2) instead of silently scanning
+  the wrong lines. Update `OPS_CRED_LENS` in `ci/history-scan.sh`
+  when a credential rotates. Lines 1, 4, 5, 6 (hostname + internal
+  paths) are NOT credentials; the repo/history gates remain the
+  publication boundary for them.
+- **Excluded from the scan:** the documented 0600 holders, which
+  legitimately contain the literals (`turnserver.conf`,
+  `dev-turn-password`, `ci.env`, `key.properties`,
+  `privacy-secrets`, `upload-keystore.jks`, `accounts.json`), and
+  `pds-data/` (PDS repo data — keys by design, not a config/log
+  surface). Anything else holding a credential literal makes the
+  run dirty.
+- **Mode audit:** every holder present must be 0600; a holder with
+  wider mode is dirty (the D3 logs were 0644). A missing holder is
+  logged and skipped, not a leak.
+- **Result:** recorded in `history-scan.json` as `ops_result`
+  (`clean`/`dirty`), `ops_hits` (file:line:class only, never
+  values), `ops_hit_count`, `ops_mode_bad`. A dirty ops pass sets
+  `result` to `ops-dirty` (exit 1) when the history comparison is
+  otherwise clean — and it also blocks a fresh baseline from
+  blessing a dirty ops dir. The ops pass has no baseline: the ops
+  dir has no known-good state to compare against.
+- **Residual:** the pass can only scan files readable by the CI
+  user; root-owned subtrees under the ops dir (e.g. a rootfs image)
+  are out of reach and silently skipped by `find`, exactly as the
+  scanner's non-repo mode has always behaved.
+
+Follow-up (coordinator, open): the current testnet seed password
+is NOT in `privacy-secrets` — its testnet line predates the reseed
+— so no gate covers it. The operator should update
+`privacy-secrets` (and `OPS_CRED_LENS` if the new line's length
+differs); do not edit the secrets file from a worker run.
 
 ## Install / update / disable
 
