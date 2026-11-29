@@ -673,6 +673,27 @@ describe('registry: warnings, run cap, image-CID resolution (M17/M-N6)', () => {
       { title: 'C', ingredients: [], steps: [], imageCids: ['cid1', 'cid2'] },
     ],
   })
+  registerImporter({
+    apiVersion: IMPORTER_API_VERSION,
+    id: 'test-cid-owner',
+    name: 'CID owner',
+    accepts: ['text'],
+    import: () => [
+      {
+        title: 'Owned',
+        ingredients: [],
+        steps: [],
+        imageCids: ['cidA'],
+        provenance: { ownerDid: 'did:key:zTestOwner1' },
+      },
+      {
+        title: 'Plain',
+        ingredients: [],
+        steps: [],
+        imageCids: ['cidB'],
+      },
+    ],
+  })
 
   it('surfaces importer warnings alongside the recipes', async () => {
     const { recipes, warnings } = await runImporter('test-warner', {
@@ -693,6 +714,25 @@ describe('registry: warnings, run cap, image-CID resolution (M17/M-N6)', () => {
       'data:image/jpeg;base64,cid1',
       'data:image/jpeg;base64,cid2',
     ])
+    expect(warnings).toEqual([])
+  })
+
+  it('passes the recipe owner DID to the resolver (M6)', async () => {
+    const seen: Array<[string, string | undefined]> = []
+    const { recipes, warnings } = await runImporter('test-cid-owner', {
+      kind: 'text',
+      text: 'x',
+      resolveImageCid: async (cid, ownerDid) => {
+        seen.push([cid, ownerDid])
+        return `data:image/jpeg;base64,${cid}`
+      },
+    })
+    expect(seen).toEqual([
+      ['cidA', 'did:key:zTestOwner1'],
+      ['cidB', undefined],
+    ])
+    expect(recipes[0].photos).toEqual(['data:image/jpeg;base64,cidA'])
+    expect(recipes[1].photos).toEqual(['data:image/jpeg;base64,cidB'])
     expect(warnings).toEqual([])
   })
 

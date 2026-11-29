@@ -1312,6 +1312,7 @@ export default function App() {
         <ImportPanel
           onClose={() => setImportOpen(false)}
           onImported={handleImportRecipes}
+          ownDid={identity?.did ?? null}
         />
       )}
       {backupOpen && identity && (

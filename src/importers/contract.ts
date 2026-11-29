@@ -34,14 +34,18 @@ export interface ImporterInput {
    * Optional app-provided resolver for image CIDs (M-N6): when an
    * importer returns `imageCids` (e.g. a saved public record's
    * `images[].ref.$link`), `runImporter` calls this for each CID and
-   * stores the returned data URL as a photo. It receives only the CID
-   * string; it returns a `data:image/…` URL, or null when the blob
-   * cannot be fetched. Importers never call it themselves — the
-   * registry does, after validation. Absent when the caller has no
-   * blob source (a bare JSON file carries no author DID to fetch
-   * from), in which case the photos are left out and warned about.
+   * stores the returned data URL as a photo. It receives the CID
+   * string and, as a second argument, the recipe's owner DID when the
+   * import knows it (a received copy's provenance); it returns a
+   * `data:image/…` URL, or null when the blob cannot be fetched.
+   * Importers never call it themselves — the registry does, after
+   * validation. Absent when the caller has no blob source, in which
+   * case the photos are left out and warned about.
    */
-  resolveImageCid?: (cid: string) => Promise<string | null>
+  resolveImageCid?: (
+    cid: string,
+    ownerDid?: string,
+  ) => Promise<string | null>
 }
 
 /**

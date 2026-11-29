@@ -59,6 +59,7 @@ import {
   validateRecipePatch,
 } from '../importers/contract'
 import { ensurePluginsLoaded, runImporter } from '../importers/registry'
+import { makePdsImageResolver } from '../importers/resolveImageCid'
 import type { RecipeInput, RecipePatch } from '../types'
 import {
   LocalApiError,
@@ -690,11 +691,19 @@ async function route(
     // M24: a URL source goes to the URL importer, and source
     // timestamps ride through from the importer and are kept on
     // create — a backup restores with its original times.
+    // M6: image CIDs in an imported public record resolve from the
+    // author's PDS (provenance owner DID first, this device's DID for
+    // its own records); without a DID the photos warn as before.
+    const ownDid = await host.getIdentityDid()
     const { recipes, warnings, timestamps, provenance, sourceIds } = await runImporter(
       r.importerId,
       url !== undefined
-        ? { kind: 'url', url }
-        : { kind: 'text', text: text as string },
+        ? { kind: 'url', url, resolveImageCid: makePdsImageResolver(ownDid) }
+        : {
+            kind: 'text',
+            text: text as string,
+            resolveImageCid: makePdsImageResolver(ownDid),
+          },
     )
     const ids = await host.importRecipes(recipes, timestamps, { provenance, sourceIds })
     return ok(201, { importer: r.importerId, imported: ids, count: ids.length, warnings })

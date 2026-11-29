@@ -6,10 +6,12 @@
  * Values here are synthetic (no live secrets); assertions are on
  * presence/absence/equality, never on secret contents.
  */
-import { describe, expect, it, afterEach } from 'vitest'
+import { describe, expect, it, afterEach, vi } from 'vitest'
 import {
   MIGRATION_MARKER_KEY,
   SECRET_KEYS,
+  AVAILABILITY_CACHE_TTL_MS,
+  AVAILABILITY_PROBE_TIMEOUT_MS,
   createSecretStore,
   degradedWriteMarkerKey,
   flushSecrets,
@@ -266,6 +268,41 @@ describe('migration', () => {
       inLocalStorage: false,
       inSecureStore: true,
     })
+  })
+})
+
+describe('availability probe (L17)', () => {
+  it('a hung Keystore probe times out instead of hanging init', async () => {
+    vi.useFakeTimers()
+    try {
+      const hanging = new FakeBackend()
+      vi.spyOn(hanging, 'isAvailable').mockImplementation(
+        () => new Promise<boolean>(() => {}),
+      )
+      const { store } = freshStore(hanging)
+      const p = store.isSecureStoreAvailable()
+      await vi.advanceTimersByTimeAsync(AVAILABILITY_PROBE_TIMEOUT_MS)
+      await expect(p).resolves.toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-probes after the cache TTL when the Keystore appears', async () => {
+    vi.useFakeTimers()
+    try {
+      const backend = new FakeBackend()
+      backend.available = false
+      const { store } = freshStore(backend)
+      await expect(store.isSecureStoreAvailable()).resolves.toBe(false)
+      backend.available = true
+      // Within the TTL the cached answer stands.
+      await expect(store.isSecureStoreAvailable()).resolves.toBe(false)
+      await vi.advanceTimersByTimeAsync(AVAILABILITY_CACHE_TTL_MS + 1)
+      await expect(store.isSecureStoreAvailable()).resolves.toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

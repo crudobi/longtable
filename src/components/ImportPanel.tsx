@@ -8,11 +8,16 @@ import {
   listPluginIssues,
   runImporter,
 } from '../importers/registry'
+import { makePdsImageResolver } from '../importers/resolveImageCid'
 import { friendlyError } from '../friendlyError'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   onClose: () => void
+  /** This device's DID, or null when it has no identity yet — the
+   * fallback author for image CIDs in the device's own public records
+   * re-imported without provenance (M6). */
+  ownDid?: string | null
   /** Create the validated recipes in the cookbook. Called only after the
    *  whole import run validated — a failed run imports nothing. The
    *  per-recipe source timestamps (M24) ride along so an import of a
@@ -40,7 +45,7 @@ interface Props {
  * a file, pasted text, or a URL. Plugins that failed to load are named,
  * with the reason, instead of failing silently.
  */
-export function ImportPanel({ onClose, onImported }: Props) {
+export function ImportPanel({ onClose, onImported, ownDid }: Props) {
   const [importers, setImporters] = useState<RecipeImporter[]>(() => listImporters())
   const [issues, setIssues] = useState(() => listPluginIssues())
   const [selectedId, setSelectedId] = useState<string>(() => listImporters()[0]?.id ?? '')
@@ -134,7 +139,13 @@ export function ImportPanel({ onClose, onImported }: Props) {
         timestamps,
         provenance,
         sourceIds,
-      } = await runImporter(selected.id, input)
+      } = await runImporter(selected.id, {
+        ...input,
+        // M6: image CIDs in an imported public record resolve from the
+        // author's PDS (provenance owner DID first, this device's DID
+        // for its own records); without a DID the photos warn as before.
+        resolveImageCid: makePdsImageResolver(ownDid),
+      })
       const summary = await onImported(recipes, timestamps, { provenance, sourceIds })
       // A null summary means creation failed (the error is already
       // shown by the caller) — report nothing, never a false success.

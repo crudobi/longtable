@@ -221,6 +221,22 @@ class CapacitorSecureBackend implements SecretBackend {
   }
 }
 
+/**
+ * How long a Keystore availability probe may run before the store
+ * treats the Keystore as unavailable (L17): a hung native bridge must
+ * not hang app startup, which awaits the probe in initSecrets.
+ */
+export const AVAILABILITY_PROBE_TIMEOUT_MS = 5_000
+
+/**
+ * How long a probed availability answer stands (L17): the old code
+ * cached it forever, so a Keystore that became available after a
+ * failed first probe (late bridge, transient failure) was never
+ * re-probed for the life of the session. Past the TTL the next
+ * ensureAvailable call probes again.
+ */
+export const AVAILABILITY_CACHE_TTL_MS = 60_000
+
 export function createSecretStore(
   backend: SecretBackend,
   local: LocalStore,
@@ -228,6 +244,7 @@ export function createSecretStore(
   const mirror = new Map<string, string>()
   let availability: boolean | null = null
   let availabilityPromise: Promise<boolean> | null = null
+  let availabilityCheckedAt = 0
   let initialized = false
   let initPromise: Promise<SecretsInitReport> | null = null
   let lastReport: SecretsInitReport | null = null
@@ -235,19 +252,44 @@ export function createSecretStore(
   let pendingCount = 0
   let tail: Promise<void> = Promise.resolve()
 
-  function ensureAvailable(): Promise<boolean> {
-    if (availability !== null) return Promise.resolve(availability)
-    if (!availabilityPromise) {
-      availabilityPromise = backend.isAvailable().then(
-        (v) => {
-          availability = v
-          return v
-        },
-        () => {
-          availability = false
-          return false
-        },
+  // One availability probe, bounded by AVAILABILITY_PROBE_TIMEOUT_MS.
+  // The first settler wins and records the answer; a late backend
+  // resolution after a timeout must not overwrite the timed-out
+  // answer — the next probe (after the TTL) is its chance.
+  function probeAvailable(): Promise<boolean> {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (value: boolean): boolean => {
+      if (settled) return value
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      availability = value
+      availabilityCheckedAt = Date.now()
+      availabilityPromise = null
+      return value
+    }
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(
+        () => resolve(finish(false)),
+        AVAILABILITY_PROBE_TIMEOUT_MS,
       )
+    })
+    const probe = backend.isAvailable().then(
+      (v) => finish(v),
+      () => finish(false),
+    )
+    return Promise.race([probe, timeout])
+  }
+
+  function ensureAvailable(): Promise<boolean> {
+    if (
+      availability !== null &&
+      Date.now() - availabilityCheckedAt < AVAILABILITY_CACHE_TTL_MS
+    ) {
+      return Promise.resolve(availability)
+    }
+    if (!availabilityPromise) {
+      availabilityPromise = probeAvailable()
     }
     return availabilityPromise
   }

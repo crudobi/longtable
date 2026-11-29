@@ -290,7 +290,10 @@ export async function runImporter(
     for (const cid of cids) {
       if ((recipe.photos?.length ?? 0) >= MAX_IMPORT_PHOTOS) break
       try {
-        const url = await input.resolveImageCid(cid)
+        const url = await input.resolveImageCid(
+          cid,
+          provenanceByIndex.get(i)?.ownerDid,
+        )
         if (typeof url === 'string' && url.startsWith('data:image/')) {
           recipe.photos = [...(recipe.photos ?? []), url]
           resolved += 1
