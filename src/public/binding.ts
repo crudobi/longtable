@@ -574,3 +574,22 @@ export function recordDevicePin(
     /* pin persistence is best-effort — verification already passed */
   }
 }
+
+/**
+ * Replace the whole device-pins store (backup restore path). Entries
+ * are filtered to the loadDevicePins shape — a malformed entry is
+ * dropped, never written. The caller is restore, which validates the
+ * payload first.
+ */
+export function saveDevicePins(kv: KeyValueStore, pins: DevicePins): void {
+  const clean: DevicePins = {}
+  for (const [accountDid, devices] of Object.entries(pins)) {
+    if (typeof devices !== 'object' || devices === null) continue
+    const per: Record<string, string> = {}
+    for (const [deviceDid, at] of Object.entries(devices)) {
+      if (typeof at === 'string') per[deviceDid] = at
+    }
+    clean[accountDid] = per
+  }
+  kv.setItem(DEVICE_PINS_KEY, JSON.stringify(clean))
+}

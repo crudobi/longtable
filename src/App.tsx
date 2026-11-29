@@ -44,6 +44,8 @@ import {
   sweepFriendsOnlyShares,
 } from './friends/service'
 import { loadVault } from './friends/shelf'
+import { recordReceivedProvenance } from './friends/provenance'
+import type { ImportProvenance } from './importers/contract'
 import { listHubs } from './hubs/hubs'
 import { loadLocalApiSettings } from './localapi/settings'
 import {
@@ -658,22 +660,82 @@ export default function App() {
    * says so, instead of leaving a partial import behind. No navigation:
    * the panel reports the imported titles.
    */
+  /**
+   * Bulk import (Import panel): recipes arrive fully validated by the
+   * importer registry, so creation here is atomic, best-effort (H11) —
+   * a mid-loop store failure rolls back what was already created and
+   * says so, instead of leaving a partial import behind. No navigation:
+   * the panel reports the imported titles.
+   *
+   * Provenance + ids (2026-11-28 fix wave): an own export re-imported
+   * while the original is still in the cookbook is a duplicate, not a
+   * second copy — a fresh id would orphan the original's public record
+   * on re-publish — so it is skipped and reported. Otherwise the
+   * export's own id is reused when free, and a received copy's
+   * provenance is recorded under its new id, so it can never be
+   * published or shared onward as the importer's own. Returns null on
+   * failure (the error is already surfaced); the panel then reports
+   * nothing instead of a false success.
+   */
   const handleImportRecipes = useCallback(
     async (
       inputs: RecipeInput[],
       timestamps?: (SourceTimestamps | undefined)[],
-    ) => {
+      extra?: {
+        provenance?: (ImportProvenance | undefined)[]
+        sourceIds?: (string | undefined)[]
+      },
+    ): Promise<{ importedTitles: string[]; skippedTitles: string[] } | null> => {
       const repo = getRepo()
       const index = await getOrCreateIndex(repo)
+      const snap = await index.doc()
+      const existing = new Set(Object.keys(snap?.recipes ?? {}))
+      const kept: {
+        input: RecipeInput
+        ts: SourceTimestamps | undefined
+        prov: ImportProvenance | undefined
+        sourceId: string | undefined
+      }[] = []
+      const skippedTitles: string[] = []
+      inputs.forEach((input, i) => {
+        const sourceId = extra?.sourceIds?.[i]
+        if (sourceId && existing.has(sourceId)) {
+          skippedTitles.push(input.title)
+          return
+        }
+        kept.push({
+          input,
+          ts: timestamps?.[i],
+          prov: extra?.provenance?.[i],
+          sourceId,
+        })
+      })
+      let ids: string[]
       try {
         // M24: source timestamps ride through, so an import of a
         // backup keeps its original times instead of "now".
-        await createRecipesAtomic(repo, index, inputs, timestamps)
+        ids = await createRecipesAtomic(
+          repo,
+          index,
+          kept.map((k) => k.input),
+          kept.map((k) => k.ts),
+          kept.map((k) => k.sourceId),
+        )
       } catch (e) {
         setError(friendlyError(e))
-        return
+        return null
       }
+      kept.forEach((k, j) => {
+        if (!k.prov || ids[j] === undefined) return
+        recordReceivedProvenance(ids[j], {
+          ownerDid: k.prov.ownerDid,
+          ownerName: k.prov.ownerName ?? '',
+          recipeId: k.prov.recipeId ?? k.sourceId ?? '',
+          receivedAt: new Date().toISOString(),
+        })
+      })
       await refresh()
+      return { importedTitles: kept.map((k) => k.input.title), skippedTitles }
     },
     [refresh],
   )

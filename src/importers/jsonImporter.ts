@@ -101,7 +101,48 @@ function mapOne(raw: unknown, index: number): ImportedRecipe {
   const ingredients = firstNonEmptyList(o.ingredients, o.recipeIngredient) ?? []
   const steps = firstNonEmptyList(o.steps, o.instructions) ?? []
   const imageCids = imageCidsFromRecord(o.images)
-  const visibility = o.visibility
+  const warnings: string[] = []
+  // Provenance (2026-11-28 fix wave): a longtable-json export marks
+  // received copies with their owner. A received copy is carried
+  // through so the caller can record it — a re-imported received copy
+  // is never publishable or shareable onward as the importer's own.
+  // Anything but a well-formed 'received' marker is not provenance.
+  let provenance: ImportedRecipe['provenance']
+  if (o.provenance === 'received') {
+    if (typeof o.ownerDid !== 'string' || !o.ownerDid.startsWith('did:key:z')) {
+      throw new ImporterError(
+        `Longtable JSON, recipe ${index + 1}: a received recipe must name its owner's DID.`,
+      )
+    }
+    provenance = {
+      ownerDid: o.ownerDid,
+      ...(typeof o.ownerName === 'string' && o.ownerName.trim()
+        ? { ownerName: o.ownerName }
+        : {}),
+      ...(typeof o.ownerRecipeId === 'string' && o.ownerRecipeId.trim()
+        ? { recipeId: o.ownerRecipeId }
+        : {}),
+    }
+  }
+  // The export's own id rides through as the source id: the caller
+  // reuses it when it is not already in the cookbook, so an own export
+  // re-imported after the original was deleted keeps its id (and its
+  // public record) instead of minting a fresh one.
+  const sourceId = typeof o.id === 'string' && o.id.trim() ? o.id : undefined
+  // Friends-only downgrade (sec L-NEW-4): a JSON export carries no
+  // vault key and no envelopes, so a friends-only tier from a file
+  // would display "encrypted for chosen friends" while no friend can
+  // read it and nothing is shared. It comes in as private, with a
+  // visible warning saying why — never silently, never as friends-only.
+  let visibility = o.visibility
+  if (visibility === 'friends-only') {
+    visibility = undefined
+    warnings.push(
+      `“${title}” was friends-only in the file, but a JSON export carries no share keys — ` +
+        'it was imported as private, so no friend can read it yet. ' +
+        'Re-share it from the original if friends should see it.',
+    )
+  }
   return {
     title,
     ingredients: ingredients as string[],
@@ -111,9 +152,11 @@ function mapOne(raw: unknown, index: number): ImportedRecipe {
     photos: o.photos as string[] | undefined,
     // The export writes the tier so a round-trip keeps it; only a real
     // tier passes through — anything else is dropped by validation.
-    ...(visibility === 'private' || visibility === 'friends-only' || visibility === 'public'
-      ? { visibility }
-      : {}),
+    // (Friends-only is downgraded to private above, with a warning.)
+    ...(visibility === 'private' || visibility === 'public' ? { visibility } : {}),
+    ...(provenance !== undefined ? { provenance } : {}),
+    ...(sourceId !== undefined ? { sourceId } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(typeof o.description === 'string' && o.description.trim()
       ? { description: o.description }
       : {}),

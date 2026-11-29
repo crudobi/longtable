@@ -404,6 +404,150 @@ describe('jsonImporter (M16/M-N6)', () => {
   })
 })
 
+describe('jsonImporter: export provenance + friends-only downgrade (2026-11-28 fix wave)', () => {
+  const TS = '2026-01-01T00:00:00.000Z'
+  const OWNER_DID = 'did:key:zTestOwner0000000000000000000000000000000000'
+
+  it('downgrades a friends-only export to private with a visible warning', async () => {
+    const exp = buildExport(
+      [
+        {
+          id: 'r1',
+          recipe: {
+            title: 'Friends Soup',
+            ingredients: ['water'],
+            steps: ['Boil'],
+            photos: [],
+            visibility: 'friends-only',
+            createdAt: TS,
+            updatedAt: TS,
+          },
+        },
+      ],
+      [],
+    )
+    const out = await jsonImporter.import({ kind: 'text', text: serializeExport(exp) })
+    expect(out).toHaveLength(1)
+    // No vault key rides in a JSON export, so the tier cannot survive.
+    expect(out[0].visibility).toBeUndefined()
+    expect(out[0].warnings?.length).toBeGreaterThan(0)
+    expect(out[0].warnings?.[0]).toMatch(/imported as private/)
+    // Validation keeps it private too.
+    expect(validateImportedRecipe(out[0], 'longtable-json', 0).visibility).toBeUndefined()
+  })
+
+  it('carries a received copy’s provenance and the export id through', async () => {
+    const exp = buildExport(
+      [
+        {
+          id: 'export-id-1',
+          recipe: {
+            title: 'Received Soup',
+            ingredients: ['water'],
+            steps: ['Boil'],
+            photos: [],
+            visibility: 'friends-only',
+            createdAt: TS,
+            updatedAt: TS,
+          },
+          provenance: {
+            kind: 'received',
+            ownerDid: OWNER_DID,
+            ownerName: 'Friend',
+            ownerRecipeId: 'owner-recipe-1',
+          },
+        },
+      ],
+      [],
+    )
+    const out = await jsonImporter.import({ kind: 'text', text: serializeExport(exp) })
+    expect(out).toHaveLength(1)
+    expect(out[0].provenance).toEqual({
+      ownerDid: OWNER_DID,
+      ownerName: 'Friend',
+      recipeId: 'owner-recipe-1',
+    })
+    expect(out[0].sourceId).toBe('export-id-1')
+    // A received copy is downgraded too — and its provenance survives
+    // the downgrade, so the caller still records it as not-ours.
+    expect(out[0].visibility).toBeUndefined()
+    expect(out[0].warnings?.length).toBeGreaterThan(0)
+  })
+
+  it('runImporter returns provenance and sourceIds parallel to recipes', async () => {
+    const exp = buildExport(
+      [
+        {
+          id: 'own-id-1',
+          recipe: {
+            title: 'Own Soup',
+            ingredients: ['water'],
+            steps: ['Boil'],
+            photos: [],
+            visibility: 'public',
+            createdAt: TS,
+            updatedAt: TS,
+          },
+          provenance: { kind: 'own' },
+        },
+        {
+          id: 'recv-id-2',
+          recipe: {
+            title: 'Received Soup',
+            ingredients: ['water'],
+            steps: ['Boil'],
+            photos: [],
+            visibility: 'friends-only',
+            createdAt: TS,
+            updatedAt: TS,
+          },
+          provenance: {
+            kind: 'received',
+            ownerDid: OWNER_DID,
+            ownerName: 'Friend',
+            ownerRecipeId: 'owner-recipe-1',
+          },
+        },
+      ],
+      [],
+    )
+    const run = await runImporter('longtable-json', {
+      kind: 'text',
+      text: serializeExport(exp),
+    })
+    expect(run.recipes).toHaveLength(2)
+    expect(run.sourceIds).toEqual(['own-id-1', 'recv-id-2'])
+    expect(run.provenance[0]).toBeUndefined()
+    expect(run.provenance[1]).toEqual({
+      ownerDid: OWNER_DID,
+      ownerName: 'Friend',
+      recipeId: 'owner-recipe-1',
+    })
+    // The received friends-only recipe is downgraded, with a warning.
+    expect(run.recipes[1].visibility).toBeUndefined()
+    expect(run.warnings.length).toBeGreaterThan(0)
+  })
+
+  it('a received marker without an owner DID fails the run', async () => {
+    await expect(
+      jsonImporter.import({
+        kind: 'text',
+        text: JSON.stringify({
+          recipes: [
+            {
+              id: 'x',
+              title: 'No Owner',
+              ingredients: [],
+              steps: [],
+              provenance: 'received',
+            },
+          ],
+        }),
+      }),
+    ).rejects.toThrow(/must name its owner's DID/)
+  })
+})
+
 describe('mealieImporter (M21)', () => {
   it('parses ISO-8601 weeks, months, and years', () => {
     expect(isoDurationToMinutes('P1W')).toBe(10080)

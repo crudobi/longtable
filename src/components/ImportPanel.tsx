@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { RecipeInput, SourceTimestamps } from '../types'
-import { MAX_IMPORT_FILE_BYTES } from '../importers/contract'
+import { MAX_IMPORT_FILE_BYTES, type ImportProvenance } from '../importers/contract'
 import type { ImporterInput, RecipeImporter } from '../importers/contract'
 import {
   ensurePluginsLoaded,
@@ -15,11 +15,20 @@ interface Props {
   /** Create the validated recipes in the cookbook. Called only after the
    *  whole import run validated — a failed run imports nothing. The
    *  per-recipe source timestamps (M24) ride along so an import of a
-   *  backup keeps its original times. */
+   *  backup keeps its original times, and the provenance + source ids
+   *  (2026-11-28 fix wave) ride along so received copies are recorded
+   *  and own exports keep their ids. Returns what was actually created
+   *  (plus duplicates skipped as already present), or null when the
+   *  creation failed — the caller already surfaced the error, and the
+   *  panel must not then report a false success. */
   onImported: (
     recipes: RecipeInput[],
     timestamps?: (SourceTimestamps | undefined)[],
-  ) => Promise<void> | void
+    extra?: {
+      provenance?: (ImportProvenance | undefined)[]
+      sourceIds?: (string | undefined)[]
+    },
+  ) => Promise<{ importedTitles: string[]; skippedTitles: string[] } | null> | void
 }
 
 /**
@@ -120,12 +129,24 @@ export function ImportPanel({ onClose, onImported }: Props) {
         recipes,
         warnings: runWarnings,
         timestamps,
+        provenance,
+        sourceIds,
       } = await runImporter(selected.id, input)
-      await onImported(recipes, timestamps)
+      const summary = await onImported(recipes, timestamps, { provenance, sourceIds })
+      // A null summary means creation failed (the error is already
+      // shown by the caller) — report nothing, never a false success.
+      if (!summary) return
+      const titles = summary.importedTitles
+      const skipped = summary.skippedTitles
       setResult(
-        (recipes.length === 1
-          ? `Imported “${recipes[0].title}”.`
-          : `Imported ${recipes.length} recipes: ${recipes.map((r) => `“${r.title}”`).join(', ')}.`) +
+        (titles.length === 0
+          ? 'Nothing new was imported.'
+          : titles.length === 1
+            ? `Imported “${titles[0]}”.`
+            : `Imported ${titles.length} recipes: ${titles.map((t) => `“${t}”`).join(', ')}.`) +
+          (skipped.length > 0
+            ? ` ${skipped.length} ${skipped.length === 1 ? 'recipe was' : 'recipes were'} already in your cookbook and ${skipped.length === 1 ? 'was' : 'were'} skipped: ${skipped.map((t) => `“${t}”`).join(', ')}.`
+            : '') +
           (runWarnings.length > 0 ? ` ${runWarnings.join(' ')}` : ''),
       )
       setWarnings(runWarnings)

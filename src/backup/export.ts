@@ -16,10 +16,22 @@
  * in the encrypted backup (src/backup/backup.ts) — restoring sharing
  * from a bare JSON export alone needs re-pairing and re-sharing. The
  * file says so in its own `notes` field so nobody mistakes it for a
- * full backup.
+ * full backup — and the notes also say, in plain words, that the
+ * friends-only recipes themselves are in the file in full: anyone
+ * holding it can read their contents.
+ *
+ * Provenance (2026-11-28 fix wave): every recipe carries a
+ * `provenance` marker — 'own', or 'received' with the owner's DID —
+ * so a re-imported received copy cannot be published or shared onward
+ * as the importer's own (the importer records it; the publish/share
+ * gates refuse it). The recipe's own export id is carried too, so an
+ * own export re-imported after the original was deleted keeps its id
+ * instead of minting a fresh one that would orphan the original's
+ * public record on re-publish.
  */
 import type { KeyValueStore } from '../identity/identity'
 import { listFriends, type FriendRecord } from '../friends/friends'
+import { getRecipeProvenance } from '../friends/provenance'
 import { getOrCreateIndex, getRecipe, listRecipes } from '../store/recipes'
 import type { YjsStore } from '../store/repo'
 import type { Recipe } from '../types'
@@ -42,6 +54,19 @@ export interface ExportedRecipe {
   cookMinutes?: number
   /** Present only when the recipe is not private. */
   visibility?: 'private' | 'friends-only' | 'public'
+  /**
+   * Provenance: 'own' for this device's own recipe, 'received' for a
+   * copy a friend shared. A received copy carries the owner's DID
+   * (and name + their recipe id when known) so the importer can record
+   * it and the publish/share gates can refuse it as not-ours.
+   */
+  provenance?: 'own' | 'received'
+  /** DID of the friend this copy was received from (received only). */
+  ownerDid?: string
+  /** Display name the owner announced, if known (received only). */
+  ownerName?: string
+  /** The owner's recipe id for this copy (received only). */
+  ownerRecipeId?: string
   description?: string
   recipeYield?: string
   tags?: string[]
@@ -54,6 +79,14 @@ export interface ExportedRecipe {
 export interface ExportedFriend {
   name: string
   did: string
+}
+
+/** Provenance for one exported recipe (see ExportedRecipe). */
+export interface ExportProvenance {
+  kind: 'own' | 'received'
+  ownerDid?: string
+  ownerName?: string
+  ownerRecipeId?: string
 }
 
 export interface LongtableExport {
@@ -71,7 +104,9 @@ export const EXPORT_NOTES =
   'Longtable recipe export. Recipes only, plus friends by name and DID. ' +
   'This file is NOT a full backup: it holds no identity key, no key-vault ' +
   'entries, and no friend pair secrets, so friends-only shares cannot be ' +
-  'restored from it alone. Use the encrypted backup (Backup panel) for that.'
+  'restored from it alone. Use the encrypted backup (Backup panel) for that. ' +
+  'Warning: this file is plaintext, and friends-only recipes are in it in ' +
+  'full — anyone holding this file can read their contents.'
 
 export class ExportError extends Error {
   constructor(message: string) {
@@ -94,7 +129,7 @@ function isVisibility(v: unknown): v is ExportedRecipe['visibility'] {
 
 /** Build the export document from already-loaded recipes and friends. */
 export function buildExport(
-  recipes: { id: string; recipe: Recipe }[],
+  recipes: { id: string; recipe: Recipe; provenance?: ExportProvenance }[],
   friends: FriendRecord[],
   exportedAt: string = new Date().toISOString(),
 ): LongtableExport {
@@ -103,7 +138,7 @@ export function buildExport(
     version: EXPORT_VERSION,
     exportedAt,
     notes: EXPORT_NOTES,
-    recipes: recipes.map(({ id, recipe }) => ({
+    recipes: recipes.map(({ id, recipe, provenance }) => ({
       id,
       title: recipe.title,
       ingredients: [...recipe.ingredients],
@@ -112,6 +147,13 @@ export function buildExport(
       ...(recipe.prepMinutes !== undefined ? { prepMinutes: recipe.prepMinutes } : {}),
       ...(recipe.cookMinutes !== undefined ? { cookMinutes: recipe.cookMinutes } : {}),
       ...(recipe.visibility !== undefined ? { visibility: recipe.visibility } : {}),
+      // Provenance rides with the recipe: 'own', or 'received' with
+      // the owner's DID, so a re-import cannot launder a received
+      // copy into an own one (see the module header).
+      ...(provenance !== undefined ? { provenance: provenance.kind } : {}),
+      ...(provenance?.ownerDid !== undefined ? { ownerDid: provenance.ownerDid } : {}),
+      ...(provenance?.ownerName !== undefined ? { ownerName: provenance.ownerName } : {}),
+      ...(provenance?.ownerRecipeId !== undefined ? { ownerRecipeId: provenance.ownerRecipeId } : {}),
       ...(recipe.description !== undefined ? { description: recipe.description } : {}),
       ...(recipe.recipeYield !== undefined ? { recipeYield: recipe.recipeYield } : {}),
       ...(recipe.tags !== undefined ? { tags: [...recipe.tags] } : {}),
@@ -181,6 +223,23 @@ export function parseExport(text: string): LongtableExport {
     if (raw.visibility !== undefined && !isVisibility(raw.visibility)) {
       throw new ExportError(`${where}: unknown visibility "${String(raw.visibility)}".`)
     }
+    if (
+      raw.provenance !== undefined &&
+      raw.provenance !== 'own' &&
+      raw.provenance !== 'received'
+    ) {
+      throw new ExportError(`${where}: unknown provenance "${String(raw.provenance)}".`)
+    }
+    if (raw.provenance === 'received') {
+      if (typeof raw.ownerDid !== 'string' || !raw.ownerDid.startsWith('did:key:z')) {
+        throw new ExportError(`${where}: a received recipe must name its owner's DID.`)
+      }
+    }
+    for (const key of ['ownerDid', 'ownerName', 'ownerRecipeId'] as const) {
+      if (raw[key] !== undefined && typeof raw[key] !== 'string') {
+        throw new ExportError(`${where}: "${key}" must be text.`)
+      }
+    }
     for (const key of ['description', 'recipeYield', 'author', 'sourceUrl'] as const) {
       if (raw[key] !== undefined && typeof raw[key] !== 'string') {
         throw new ExportError(`${where}: "${key}" must be text.`)
@@ -201,6 +260,12 @@ export function parseExport(text: string): LongtableExport {
       ...(typeof raw.prepMinutes === 'number' ? { prepMinutes: raw.prepMinutes } : {}),
       ...(typeof raw.cookMinutes === 'number' ? { cookMinutes: raw.cookMinutes } : {}),
       ...(isVisibility(raw.visibility) ? { visibility: raw.visibility } : {}),
+      ...(raw.provenance === 'own' || raw.provenance === 'received'
+        ? { provenance: raw.provenance }
+        : {}),
+      ...(typeof raw.ownerDid === 'string' ? { ownerDid: raw.ownerDid } : {}),
+      ...(typeof raw.ownerName === 'string' ? { ownerName: raw.ownerName } : {}),
+      ...(typeof raw.ownerRecipeId === 'string' ? { ownerRecipeId: raw.ownerRecipeId } : {}),
       ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
       ...(typeof raw.recipeYield === 'string' ? { recipeYield: raw.recipeYield } : {}),
       ...(isStringArray(raw.tags) ? { tags: raw.tags } : {}),
@@ -244,10 +309,42 @@ export async function collectExport(
 ): Promise<LongtableExport> {
   const index = await getOrCreateIndex(repo, kv)
   const summaries = await listRecipes(index)
-  const recipes: { id: string; recipe: Recipe }[] = []
+  const recipes: { id: string; recipe: Recipe; provenance: ExportProvenance }[] = []
+  let skipped = 0
   for (const s of summaries) {
     const recipe = await getRecipe(repo, s.url)
-    if (recipe) recipes.push({ id: s.id, recipe })
+    if (!recipe) {
+      skipped++
+      continue
+    }
+    // Provenance rides with the recipe: a received copy is marked
+    // with its owner, so re-import cannot launder it into an own
+    // recipe; an own recipe is marked 'own' explicitly, so the
+    // importer can tell it apart from an old export with no marker.
+    const prov = getRecipeProvenance(s.id, kv)
+    recipes.push({
+      id: s.id,
+      recipe,
+      provenance: prov
+        ? {
+            kind: 'received',
+            ownerDid: prov.ownerDid,
+            ...(prov.ownerName ? { ownerName: prov.ownerName } : {}),
+            ...(prov.recipeId ? { ownerRecipeId: prov.recipeId } : {}),
+          }
+        : { kind: 'own' },
+    })
+  }
+  // An export that silently drops recipes is worse than no export: the
+  // user reads "Exported N recipes" and believes it complete. An index
+  // entry whose document cannot be read means the index or the store
+  // is damaged — refuse, and say how many recipes are unreadable.
+  if (skipped > 0) {
+    throw new ExportError(
+      `Cannot export right now: ${skipped} ${skipped === 1 ? 'recipe' : 'recipes'} ` +
+        `in the cookbook could not be read. An export made now would leave ` +
+        `${skipped === 1 ? 'it' : 'them'} out, so nothing was written.`,
+    )
   }
   return buildExport(recipes, listFriends(kv))
 }

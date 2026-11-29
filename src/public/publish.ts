@@ -378,9 +378,9 @@ export function getPublication(
  * cache — the PDS putRecord already succeeded, and failing the publish
  * after the record went live would report the opposite of the truth.
  * The corruption banner surfaces the damage; restore or discarding
- * the damaged copy heals the registry. (The publications registry is
- * NOT part of the encrypted backup, so restore cannot heal it — a
- * re-publish after discarding rebuilds the entries.)
+ * the damaged copy heals the registry. (The publications registry IS
+ * part of the encrypted backup, so a restore replaces it wholesale;
+ * a re-publish after discarding rebuilds the entries.)
  */
 function savePublication(pub: Publication, kv: PublicKv): void {
   // Load first: the load is what detects (and records) corruption, so
@@ -395,6 +395,22 @@ function savePublication(pub: Publication, kv: PublicKv): void {
   }
   all[pub.rkey] = pub
   kv.setItem(PUBLICATIONS_KEY, JSON.stringify(all))
+}
+
+/**
+ * Replace the whole publications registry (backup restore path).
+ * Entries that fail validation are dropped, never written: restore
+ * validates the payload first, so a drop here means a caller bug, not
+ * a damaged backup — and a half-valid registry must never be written
+ * over a good one. The caller clears the corruption record first
+ * (restore is the deliberate replacement path).
+ */
+export function savePublications(kv: PublicKv, pubs: Record<string, Publication>): void {
+  const valid: Record<string, Publication> = {}
+  for (const [key, pub] of Object.entries(pubs)) {
+    if (isPublication(pub) && pub.rkey === key) valid[key] = pub
+  }
+  kv.setItem(PUBLICATIONS_KEY, JSON.stringify(valid))
 }
 
 /** Drop a registry entry. Skipped (not thrown) when the registry is corrupt: the entry is unreadable either way, and the PDS delete already succeeded. */

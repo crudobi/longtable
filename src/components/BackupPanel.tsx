@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import type { Identity } from '../identity/identity'
 import { getRepo } from '../store/repo'
 import {
+  BACKUP_MAX_FILE_BYTES,
   backupFileName,
   collectBackup,
   createEncryptedBackup,
@@ -51,6 +52,14 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
   const [restoreFileName, setRestoreFileName] = useState('')
   const [replaceConfirmed, setReplaceConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
+  /**
+   * Set after a successful restore: the app is running on the stale
+   * in-memory identity until it reloads (the restored secret is in the
+   * store, the old key is still signing). Interaction is blocked and
+   * the app reloads immediately; the manual button stays as a fallback
+   * for the case the automatic reload does not happen.
+   */
+  const [mustReload, setMustReload] = useState(false)
   const [result, setResult] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -67,6 +76,18 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
     if (!file) {
       setRestoreFileText(null)
       setRestoreFileName('')
+      return
+    }
+    // Size cap before reading: a multi-hundred-MB file cannot be a
+    // backup anyway, and reading it into component state first would
+    // waste the device's memory (sec L-NEW-2).
+    if (file.size > BACKUP_MAX_FILE_BYTES) {
+      setRestoreFileText(null)
+      setRestoreFileName('')
+      setError(
+        `That file is too large (${(file.size / 1048576).toFixed(1)} MB; ` +
+          `at most ${BACKUP_MAX_FILE_BYTES / 1048576} MB). Choose a real backup file.`,
+      )
       return
     }
     try {
@@ -153,18 +174,51 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
       // or the reload below would migrate the still-damaged Keystore
       // values back over the restored ones (Wave 4A open item 2).
       await flushSecrets()
+      const droppedParts: string[] = []
+      if (report.droppedShares > 0) {
+        droppedParts.push(
+          `${report.droppedShares} orphan share${report.droppedShares === 1 ? '' : 's'}`,
+        )
+      }
+      if (report.droppedReceived > 0) {
+        droppedParts.push(
+          `${report.droppedReceived} stale received-share entr${report.droppedReceived === 1 ? 'y' : 'ies'}`,
+        )
+      }
+      if (report.droppedPublications > 0) {
+        droppedParts.push(
+          `${report.droppedPublications} publication${report.droppedPublications === 1 ? '' : 's'}`,
+        )
+      }
       const dropped =
-        report.droppedShares + report.droppedReceived > 0
-          ? ` (${report.droppedShares} orphan share${report.droppedShares === 1 ? '' : 's'} and ` +
-            `${report.droppedReceived} stale received-share entr${report.droppedReceived === 1 ? 'y' : 'ies'} ` +
-            'had no recipe to attach to and were left out.)'
+        droppedParts.length > 0
+          ? ` (${droppedParts.join(', ')} had no recipe to attach to and were left out.)`
+          : ''
+      const pubs =
+        report.publications > 0
+          ? `, ${report.publications} publication${report.publications === 1 ? '' : 's'}`
           : ''
       setResult(
         `Restored ${report.recipes} recipes, ${report.friends} friends, ` +
-          `${report.shares} shares, and the vault from the backup made ${report.exportedAt.slice(0, 10)}.${dropped} ` +
-          'Reload the app to use the restored identity.',
+          `${report.shares} shares${pubs}, and the vault from the backup made ${report.exportedAt.slice(0, 10)}.${dropped} ` +
+          'Reloading the app to use the restored identity…',
       )
       onRestored()
+      // Force the reload now: the app is still running on the stale
+      // in-memory identity (old key signing, channels torn down), and
+      // a manual button lets the user walk away without reloading.
+      // Block interaction until the reload happens; if it throws (a
+      // non-browser host), the manual button below stays available.
+      setMustReload(true)
+      try {
+        window.location.reload()
+      } catch {
+        setResult(
+          `Restored ${report.recipes} recipes, ${report.friends} friends, ` +
+            `${report.shares} shares${pubs}, and the vault from the backup made ${report.exportedAt.slice(0, 10)}.${dropped} ` +
+            'Reload the app to use the restored identity.',
+        )
+      }
     } catch (e) {
       setError(friendlyError(e))
     } finally {
@@ -194,20 +248,31 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           DID. It opens in the app&apos;s Import panel. It is{' '}
           <strong>not</strong> a full backup: it holds no identity key, no
           key vault, and no pair secrets, so friends-only shares
-          can&apos;t be restored from it alone.
+          can&apos;t be restored from it alone. And it is{' '}
+          <strong>plaintext</strong>: friends-only recipes are in it in
+          full, so anyone holding the file can read their contents.
+          A friends-only recipe imported back from it comes in as
+          private, with no share keys — re-share it from the original
+          if friends should see it.
         </p>
         <div className="modal-actions">
-          <button className="primary" data-testid="export-recipes" disabled={busy} onClick={() => void doExport()}>
+          <button className="primary" data-testid="export-recipes" disabled={busy || mustReload} onClick={() => void doExport()}>
             {busy ? 'Working…' : 'Export recipes'}
           </button>
         </div>
 
         <h3>Encrypted backup (.ltbackup)</h3>
         <p className="muted">
-          Everything: identity key, friends and pair secrets, key vault,
-          shares, and all recipes. Protected by a passphrase only you
-          know — it is never stored on this device, and without it the
-          backup cannot be opened. There is no recovery.
+          Identity key, friends and pair secrets, key vault, shares,
+          all recipes, the publications list, and the secondary security
+          state (used invites, pending revocations, device pins, and
+          which recipes you received from friends). Protected by a
+          passphrase only you know — it is never stored on this device,
+          and without it the backup cannot be opened. There is no
+          recovery. Not in the backup: hub configuration, the publishing
+          sign-in, the public records themselves (they live on the
+          publishing server), and local API settings — those need
+          re-entering or re-signing after a restore.
           {!identity && (
             <>
               {' '}Creating a backup needs a working device identity, so
@@ -223,8 +288,12 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           data-testid="backup-passphrase"
           value={createPass}
           onChange={(e) => setCreatePass(e.target.value)}
-          placeholder="At least 8 characters"
+          placeholder="At least 12 characters"
         />
+        <p className="muted">
+          Use at least 12 characters — a phrase of several random words
+          is best. Common passwords are refused.
+        </p>
         <label className="field-label" htmlFor="backup-passphrase-confirm">Repeat the passphrase</label>
         <input
           id="backup-passphrase-confirm"
@@ -239,7 +308,7 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           <button
             className="primary"
             data-testid="create-backup"
-            disabled={busy || !identity || !createPass || !createConfirm}
+            disabled={busy || mustReload || !identity || !createPass || !createConfirm}
             onClick={() => void doCreateBackup()}
           >
             {busy ? 'Working…' : 'Create encrypted backup'}
@@ -250,9 +319,10 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
         <p className="muted">
           Restoring <strong>replaces everything on this device</strong>{' '}
           — recipes, friends, shares, and identity — with what is in the
-          backup file. A wrong passphrase or a damaged file changes
-          nothing: the restore refuses and your current data stays as it
-          is.
+          backup file. A wrong passphrase or a damaged file is caught
+          before the replacement starts, so the restore refuses and your
+          current data stays as it is. If something goes wrong once the
+          replacement has started, the app puts your previous data back.
         </p>
         <label className="field-label" htmlFor="restore-file">Backup file</label>
         <input
@@ -287,7 +357,7 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           <button
             className="primary"
             data-testid="run-restore"
-            disabled={busy || !restoreFileText || !restorePass || !replaceConfirmed}
+            disabled={busy || mustReload || !restoreFileText || !restorePass || !replaceConfirmed}
             onClick={() => void doRestore()}
           >
             {busy ? 'Working…' : 'Restore from backup'}
@@ -297,7 +367,7 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
               Reload app
             </button>
           )}
-          <button className="ghost" data-testid="close-backup" onClick={onClose}>
+          <button className="ghost" data-testid="close-backup" disabled={mustReload} onClick={onClose}>
             Done
           </button>
         </div>

@@ -161,7 +161,7 @@ export interface UsedInvite {
   usedAt: string
 }
 
-const USED_INVITES_KEY = 'longtable:used-invites:v1'
+export const USED_INVITES_KEY = 'longtable:used-invites:v1'
 
 export function loadUsedInvites(
   kv: KeyValueStore = secretKv,
@@ -176,7 +176,7 @@ export function loadUsedInvites(
   }
 }
 
-function saveUsedInvites(invites: UsedInvite[], kv: KeyValueStore): void {
+export function saveUsedInvites(invites: UsedInvite[], kv: KeyValueStore): void {
   kv.setItem(USED_INVITES_KEY, JSON.stringify(invites))
 }
 
