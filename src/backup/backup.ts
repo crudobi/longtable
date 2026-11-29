@@ -1209,6 +1209,14 @@ export async function restoreBackup(
     clearCorruptStore(SHARES_KEY)
     clearCorruptStore(RECEIVED_KEY)
     clearCorruptStore(PUBLICATIONS_KEY)
+    // Rel NEW-M4: the three stores routed through assertStoreWritable
+    // refuse to overwrite corrupt bytes — restore clears their
+    // records first, like the stores above, so a restore over damaged
+    // used-invites / pending-revocations / provenance bytes replaces
+    // them instead of failing mid-write.
+    clearCorruptStore(USED_INVITES_KEY)
+    clearCorruptStore(PENDING_REVOCATIONS_KEY)
+    clearCorruptStore(PROVENANCE_KEY)
     // The DID-mismatch check happens BEFORE the write: passing the
     // expected DID makes restoreIdentitySecret throw before storing
     // anything, so a mismatch can no longer strand a half-written

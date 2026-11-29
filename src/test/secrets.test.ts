@@ -11,14 +11,16 @@ import {
   MIGRATION_MARKER_KEY,
   SECRET_KEYS,
   createSecretStore,
+  degradedWriteMarkerKey,
   flushSecrets,
+  initSecrets,
   memoryLocalStore,
   resetSecretStoreForTests,
   secretKv,
   type LocalStore,
   type SecretBackend,
 } from '../secrets/secretStore'
-import { getOrCreateIdentity } from '../identity/identity'
+import { IdentityDamagedError, getOrCreateIdentity } from '../identity/identity'
 import { loadVault, saveVault } from '../friends/shelf'
 import { listFriends, saveFriend, type FriendRecord } from '../friends/friends'
 import {
@@ -343,5 +345,143 @@ describe('secret accessor wiring (default kv is the secure store)', () => {
     await flushSecrets()
     expect(backend.map.has(SESSION_KEY)).toBe(false)
     expect(loadSession()).toBeNull()
+  })
+})
+
+describe('H4 — post-migration unreadable identity throws instead of minting (rel NEW-H3)', () => {
+  it('legacy-absent + unreadable Keystore entry + migration marker throws IdentityDamagedError', async () => {
+    const backend = new FakeBackend()
+    backend.failGet.add(IDENTITY_KEY)
+    const local = memoryLocalStore()
+    // A previous launch migrated successfully (marker set) and cleared
+    // the legacy copy; the Keystore entry has since become unreadable.
+    local.setItem(MIGRATION_MARKER_KEY, '1')
+    resetSecretStoreForTests(backend, local)
+    const report = await initSecrets()
+    expect(report.perKey[IDENTITY_KEY].outcome).toBe('failed')
+    await expect(getOrCreateIdentity()).rejects.toBeInstanceOf(IdentityDamagedError)
+  })
+
+  it('Keystore unavailable at startup with a migration marker throws instead of minting', async () => {
+    const backend = new FakeBackend()
+    backend.available = false
+    const local = memoryLocalStore()
+    local.setItem(MIGRATION_MARKER_KEY, '1')
+    resetSecretStoreForTests(backend, local)
+    const report = await initSecrets()
+    expect(report.secureAvailable).toBe(false)
+    await expect(getOrCreateIdentity()).rejects.toBeInstanceOf(IdentityDamagedError)
+  })
+
+  it('no migration marker: a fresh device still mints even when the Keystore read fails', async () => {
+    const backend = new FakeBackend()
+    backend.failGet.add(IDENTITY_KEY)
+    const local = memoryLocalStore()
+    resetSecretStoreForTests(backend, local)
+    await initSecrets()
+    const id = await getOrCreateIdentity()
+    expect(id.did.startsWith('did:key:z')).toBe(true)
+  })
+})
+
+describe('migration prefers a marked newer localStorage copy (M-NEW-4)', () => {
+  it('a degraded-mode write wins over the stale Keystore value at migration', async () => {
+    const backend = new FakeBackend()
+    backend.available = false
+    const local = memoryLocalStore()
+    // The Keystore holds the pre-rotation value; the rotation happened
+    // while degraded, so only localStorage has the new one.
+    backend.map.set(VAULT_KEY, '{"old":1}')
+    const store = createSecretStore(backend, local)
+    store.kv.setItem(VAULT_KEY, '{"new":1}')
+    await store.flushSecrets()
+    expect(local.getItem(VAULT_KEY)).toBe('{"new":1}')
+    expect(local.getItem(degradedWriteMarkerKey(VAULT_KEY))).not.toBeNull()
+    // Keystore comes back: migration must prefer the marked copy.
+    backend.available = true
+    const store2 = createSecretStore(backend, local)
+    const report2 = await store2.initSecrets()
+    expect(report2.perKey[VAULT_KEY].outcome).toBe('moved-degraded')
+    expect(backend.map.get(VAULT_KEY)).toBe('{"new":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+    expect(local.getItem(degradedWriteMarkerKey(VAULT_KEY))).toBeNull()
+  })
+
+  it('a Keystore write after a degraded write wins at migration', async () => {
+    const backend = new FakeBackend()
+    backend.available = false
+    const local = memoryLocalStore()
+    backend.map.set(VAULT_KEY, '{"old":1}')
+    const store = createSecretStore(backend, local)
+    store.kv.setItem(VAULT_KEY, '{"degraded":1}')
+    await store.flushSecrets()
+    // Keystore comes back and a newer write lands in it before the next launch.
+    backend.available = true
+    const store2 = createSecretStore(backend, local)
+    store2.kv.setItem(VAULT_KEY, '{"newest":1}')
+    await store2.flushSecrets()
+    expect(backend.map.get(VAULT_KEY)).toBe('{"newest":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+    // Next launch: no marker, the Keystore value stands.
+    const store3 = createSecretStore(backend, local)
+    const report3 = await store3.initSecrets()
+    expect(report3.perKey[VAULT_KEY].outcome).toBe('already-secure')
+    expect(store3.kv.getItem(VAULT_KEY)).toBe('{"newest":1}')
+  })
+
+  it('an unmarked stale localStorage copy still loses to the Keystore value', async () => {
+    const { backend, local, store } = freshStore()
+    backend.map.set(VAULT_KEY, '{"newer":1}')
+    // A legacy copy with no marker (pre-marker install, or a write
+    // that landed in the Keystore before a kill skipped the clear).
+    local.setItem(VAULT_KEY, '{"stale":1}')
+    const report = await store.initSecrets()
+    expect(report.perKey[VAULT_KEY].outcome).toBe('already-secure')
+    expect(store.kv.getItem(VAULT_KEY)).toBe('{"newer":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+  })
+})
+
+describe('failed persists stay durable and migrate next launch (N-B)', () => {
+  it('a failed Keystore write stays in localStorage with a marker, then migrates', async () => {
+    const backend = new FakeBackend()
+    const local = memoryLocalStore()
+    backend.map.set(VAULT_KEY, '{"old":1}')
+    const store = createSecretStore(backend, local)
+    store.kv.setItem(VAULT_KEY, '{"new":1}')
+    // The Keystore write fails: the value must not live only in the mirror.
+    backend.failSet.add(VAULT_KEY)
+    await store.flushSecrets()
+    expect(store.kv.getItem(VAULT_KEY)).toBe('{"new":1}')
+    expect(local.getItem(VAULT_KEY)).toBe('{"new":1}')
+    expect(local.getItem(degradedWriteMarkerKey(VAULT_KEY))).not.toBeNull()
+    const status = await store.secretsStatus()
+    expect(status.lastPersistError).not.toBeNull()
+    // Next launch, Keystore healthy: migration prefers the marked copy.
+    backend.failSet.delete(VAULT_KEY)
+    const store2 = createSecretStore(backend, local)
+    const report2 = await store2.initSecrets()
+    expect(report2.perKey[VAULT_KEY].outcome).toBe('moved-degraded')
+    expect(backend.map.get(VAULT_KEY)).toBe('{"new":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+  })
+
+  it('a superseding write is not cleared by an older queued op', async () => {
+    const { backend, local, store } = freshStore()
+    store.kv.setItem(VAULT_KEY, '{"v1":1}')
+    store.kv.setItem(VAULT_KEY, '{"v2":1}')
+    await store.flushSecrets()
+    expect(backend.map.get(VAULT_KEY)).toBe('{"v2":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+    expect(store.kv.getItem(VAULT_KEY)).toBe('{"v2":1}')
+  })
+
+  it('a confirmed write clears its write-through copy and marker', async () => {
+    const { backend, local, store } = freshStore()
+    store.kv.setItem(VAULT_KEY, '{"v":1}')
+    await store.flushSecrets()
+    expect(backend.map.get(VAULT_KEY)).toBe('{"v":1}')
+    expect(local.getItem(VAULT_KEY)).toBeNull()
+    expect(local.getItem(degradedWriteMarkerKey(VAULT_KEY))).toBeNull()
   })
 })

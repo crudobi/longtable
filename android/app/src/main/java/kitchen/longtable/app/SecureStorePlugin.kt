@@ -1,5 +1,6 @@
 package kitchen.longtable.app
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
@@ -42,10 +43,24 @@ class SecureStorePlugin : Plugin() {
     companion object {
         private const val TAG = "LongtableSecureStore"
         private const val PREFS_FILE = "longtable-secrets"
+        /**
+         * Plain (non-encrypted) metadata file holding ONLY key names
+         * (L-NEW-6): `keys()` used to enumerate `EncryptedSharedPreferences.all`,
+         * which decrypts every secret into native memory just to list
+         * names. The names themselves are not secret (the JS layer
+         * knows the fixed key list), so they live here as boolean flags.
+         * The encrypted store stays authoritative for values; the meta
+         * file is best-effort bookkeeping, backfilled once from the
+         * encrypted store when it is empty (see keys()).
+         */
+        private const val META_PREFS_FILE = "longtable-secrets-meta"
     }
 
     @Volatile
     private var prefs: SharedPreferences? = null
+
+    @Volatile
+    private var metaPrefs: SharedPreferences? = null
 
     @Volatile
     private var initFailed: Boolean = false
@@ -75,6 +90,43 @@ class SecureStorePlugin : Plugin() {
             Log.e(TAG, "EncryptedSharedPreferences init failed", e)
             initFailed = true
             null
+        }
+    }
+
+    /**
+     * Lazily create the plain metadata preferences (key names only,
+     * never values). Plain SharedPreferences cannot fail the way the
+     * encrypted store can, so this returns null only when the context
+     * itself is unavailable.
+     */
+    @Synchronized
+    private fun metaPrefs(): SharedPreferences? {
+        metaPrefs?.let { return it }
+        return try {
+            context
+                .getSharedPreferences(META_PREFS_FILE, Context.MODE_PRIVATE)
+                .also { metaPrefs = it }
+        } catch (e: Exception) {
+            Log.e(TAG, "SecureStore meta prefs init failed", e)
+            null
+        }
+    }
+
+    /** Record a key name in the metadata file (best-effort, never fatal). */
+    private fun trackKey(key: String) {
+        try {
+            metaPrefs()?.edit()?.putBoolean(key, true)?.commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "SecureStore trackKey failed", e)
+        }
+    }
+
+    /** Drop a key name from the metadata file (best-effort, never fatal). */
+    private fun untrackKey(key: String) {
+        try {
+            metaPrefs()?.edit()?.remove(key)?.commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "SecureStore untrackKey failed", e)
         }
     }
 
@@ -125,10 +177,17 @@ class SecureStorePlugin : Plugin() {
             return
         }
         try {
-            // apply() is async to disk; the JS layer verifies a
-            // migration with a read-back before it clears the
-            // localStorage copy, so the async flush is safe here.
-            store.edit().putString(key, value).apply()
+            // M-NEW-3: commit() is synchronous to disk; resolve means
+            // on-disk. apply() is async-to-disk, so a force-stop after
+            // resolve but before the apply worker ran lost the write —
+            // and the JS read-back verified only the in-memory map, not
+            // the disk. commit() returns false when the write did not
+            // land; that rejects instead of resolving.
+            if (!store.edit().putString(key, value).commit()) {
+                call.reject("secure storage write failed")
+                return
+            }
+            trackKey(key)
             call.resolve()
         } catch (e: Exception) {
             Log.e(TAG, "SecureStore set failed", e)
@@ -149,7 +208,12 @@ class SecureStorePlugin : Plugin() {
             return
         }
         try {
-            store.edit().remove(key).apply()
+            // M-NEW-3: synchronous commit, same durability argument as set().
+            if (!store.edit().remove(key).commit()) {
+                call.reject("secure storage remove failed")
+                return
+            }
+            untrackKey(key)
             call.resolve()
         } catch (e: Exception) {
             Log.e(TAG, "SecureStore remove failed", e)
@@ -166,7 +230,27 @@ class SecureStorePlugin : Plugin() {
         }
         try {
             val ret = JSObject()
-            ret.put("keys", JSONArray(store.all.keys.toList()))
+            // L-NEW-6: key names come from the plain metadata file, NOT
+            // from EncryptedSharedPreferences.all — that call builds a
+            // map of decrypted values for every entry, decrypting all
+            // seven secrets into native memory just to list names.
+            // One-time backfill: an install that predates the metadata
+            // file has an empty meta file but entries in the encrypted
+            // store, so the first keys() call copies the names over
+            // (one decrypting enumeration, then never again). A store
+            // with genuinely no keys backfills to empty, which is cheap.
+            val meta = metaPrefs()
+            val names: Set<String> =
+                if (meta != null && meta.all.isEmpty()) {
+                    val fromStore = store.all.keys
+                    meta.edit().apply {
+                        for (name in fromStore) putBoolean(name, true)
+                    }.commit()
+                    fromStore
+                } else {
+                    meta?.all?.keys ?: emptySet()
+                }
+            ret.put("keys", JSONArray(names.toList()))
             call.resolve(ret)
         } catch (e: Exception) {
             Log.e(TAG, "SecureStore keys failed", e)

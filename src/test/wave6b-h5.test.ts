@@ -74,16 +74,22 @@ import {
   memoryStore,
 } from '../store/recipes'
 import {
+  AtprotoClient,
   clearSession,
   loadSession,
   PUBLICATIONS_KEY,
   saveSession,
 } from '../public/atproto'
-import { getPublication } from '../public/publish'
+import {
+  getPublication,
+  sweepOrphanedPublications,
+  unpublishRecipe,
+} from '../public/publish'
 import {
   applyVisibilityFlow,
   performDeleteFlow,
   PublicCopyLiveError,
+  WrongAccountError,
 } from '../recipeFlows'
 import { createLocalApiHost, LocalApiError } from '../localapi/host'
 import {
@@ -397,6 +403,294 @@ describe('H5 localhost API inherits the refusal', () => {
       expect(fake.calls).toContain('com.atproto.repo.deleteRecord')
       const after = await getRecipe(getRepo(), url)
       expect(after?.visibility ?? 'private').toBe('private')
+    } finally {
+      fake.restore()
+    }
+  })
+})
+
+const OTHER_ACCT = 'did:plc:otheracct'
+
+function signInAs(did: string): void {
+  saveSession({
+    did,
+    handle: 'other.test',
+    pdsUrl: PDS,
+    accessJwt: 'access-1',
+    refreshJwt: 'refresh-1',
+  })
+}
+
+/** Fake PDS where deleteRecord 404s (the record is already gone). */
+function installFakePds404(): { calls: string[]; restore: () => void } {
+  const calls: string[] = []
+  const origFetch = globalThis.fetch
+  const fetchFn = async (url: string): Promise<Response> => {
+    const u = new URL(String(url))
+    const path = u.pathname.replace(/^\/xrpc\//, '')
+    calls.push(path)
+    const json = (obj: unknown, status = 200) =>
+      new Response(JSON.stringify(obj), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    if (path === 'com.atproto.repo.deleteRecord') {
+      return json({ error: 'RecordNotFound', message: 'Record not found' }, 404)
+    }
+    if (path === 'com.atproto.repo.getRecord') {
+      return json({ error: 'RecordNotFound', message: 'Record not found' }, 400)
+    }
+    if (path === 'com.atproto.server.getSession') {
+      return json({ did: ACCT, handle: 'alice.test' })
+    }
+    return json({ error: 'Unknown', message: `no fake endpoint: ${path}` }, 404)
+  }
+  globalThis.fetch = fetchFn as typeof fetch
+  return { calls, restore: () => void (globalThis.fetch = origFetch) }
+}
+
+/** Fake PDS where deleteRecord fails hard (server does not answer). */
+function installFakePdsFailing(): { calls: string[]; restore: () => void } {
+  const calls: string[] = []
+  const origFetch = globalThis.fetch
+  const fetchFn = async (url: string): Promise<Response> => {
+    const u = new URL(String(url))
+    const path = u.pathname.replace(/^\/xrpc\//, '')
+    calls.push(path)
+    const json = (obj: unknown, status = 200) =>
+      new Response(JSON.stringify(obj), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    if (path === 'com.atproto.repo.deleteRecord') {
+      return json({ error: 'Unknown', message: 'boom' }, 500)
+    }
+    if (path === 'com.atproto.repo.getRecord') {
+      return json({ error: 'RecordNotFound', message: 'Record not found' }, 400)
+    }
+    if (path === 'com.atproto.server.getSession') {
+      return json({ did: ACCT, handle: 'alice.test' })
+    }
+    return json({ error: 'Unknown', message: `no fake endpoint: ${path}` }, 404)
+  }
+  globalThis.fetch = fetchFn as typeof fetch
+  return { calls, restore: () => void (globalThis.fetch = origFetch) }
+}
+
+describe('M-NEW-5 wrong-account refusal (flow level)', () => {
+  it('public→private flip signed in as the wrong account is refused, tier stays public', async () => {
+    const { id, url, recipe } = await publicRecipe()
+    stagePublication(id)
+    signInAs(OTHER_ACCT)
+    let refusal: unknown
+    try {
+      await applyVisibilityFlow(id, recipe, 'private', { identity: null })
+    } catch (e) {
+      refusal = e
+    }
+    expect(refusal).toBeInstanceOf(WrongAccountError)
+    expect((refusal as WrongAccountError).publicationDid).toBe(ACCT)
+    expect((refusal as WrongAccountError).sessionDid).toBe(OTHER_ACCT)
+    expect((refusal as Error).message).toMatch(/listed under/)
+    const after = await getRecipe(getRepo(), url)
+    expect(after?.visibility).toBe('public')
+    expect(getPublication(id)).not.toBeNull()
+  })
+
+  it('delete signed in as the wrong account is refused, local copy and registry stay', async () => {
+    const repo = getRepo()
+    const index = await getOrCreateIndex(repo, memoryStore())
+    const { id } = await publicRecipe()
+    stagePublication(id)
+    signInAs(OTHER_ACCT)
+    let refusal: unknown
+    try {
+      await performDeleteFlow(id, { identity: null })
+    } catch (e) {
+      refusal = e
+    }
+    expect(refusal).toBeInstanceOf(WrongAccountError)
+    expect((refusal as Error).message).toMatch(/listed under/)
+    expect((await listRecipes(index)).some((r) => r.id === id)).toBe(true)
+    expect(getPublication(id)).not.toBeNull()
+  })
+
+  it('localhost API maps the wrong-account refusal to 422', async () => {
+    const host = createLocalApiHost({
+      applyDelete: (id) => performDeleteFlow(id, { identity: null }),
+      applyVisibility: (id, recipe, tier) =>
+        applyVisibilityFlow(id, recipe, tier, { identity: null }),
+      canPublish: () => loadSession() != null,
+    })
+    const { id, url } = await publicRecipe()
+    stagePublication(id)
+    signInAs(OTHER_ACCT)
+    let err: unknown
+    try {
+      await host.setVisibility(id, 'private')
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(LocalApiError)
+    expect((err as LocalApiError).status).toBe(422)
+    expect((err as LocalApiError).message).toMatch(/listed under/)
+    const after = await getRecipe(getRepo(), url)
+    expect(after?.visibility).toBe('public')
+  })
+})
+
+describe('M-NEW-5 unpublishRecipe does not drop the entry on a wrong-DID 404', () => {
+  it('wrong session + 404 throws and keeps the registry entry', async () => {
+    const fake = installFakePds404()
+    try {
+      const { id } = await publicRecipe()
+      stagePublication(id)
+      signInAs(OTHER_ACCT)
+      const session = loadSession()
+      expect(session).not.toBeNull()
+      const client = new AtprotoClient(PDS)
+      await expect(unpublishRecipe(client, session!, id)).rejects.toThrow(
+        /is not the account it was published under/,
+      )
+      expect(getPublication(id)).not.toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('same session + 404 resolves as already gone, drops the entry, and warns (L-NEW-15)', async () => {
+    const fake = installFakePds404()
+    try {
+      const { id } = await publicRecipe()
+      stagePublication(id)
+      signIn()
+      const session = loadSession()
+      expect(session).not.toBeNull()
+      const client = new AtprotoClient(PDS)
+      const res = await unpublishRecipe(client, session!, id)
+      expect(res.warnings.join(' ')).toMatch(/already gone/)
+      expect(getPublication(id)).toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+})
+
+describe('L-NEW-15 unpublish warnings reach the flow warnings', () => {
+  it('signed-in delete with an already-gone record warns instead of staying silent', async () => {
+    const fake = installFakePds404()
+    try {
+      const owner = await identityFromSeed(seed(31))
+      const repo = getRepo()
+      const index = await getOrCreateIndex(repo, memoryStore())
+      const { id } = await publicRecipe()
+      stagePublication(id)
+      signIn()
+      const warnings = await performDeleteFlow(id, { identity: owner })
+      expect(warnings.join(' ')).toMatch(/already gone/)
+      expect((await listRecipes(index)).some((r) => r.id === id)).toBe(false)
+      expect(getPublication(id)).toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('signed-in flip with an already-gone record warns and still changes the tier', async () => {
+    const fake = installFakePds404()
+    try {
+      const owner = await identityFromSeed(seed(31))
+      const { id, url, recipe } = await publicRecipe()
+      stagePublication(id)
+      signIn()
+      const warnings = await applyVisibilityFlow(id, recipe, 'private', {
+        identity: owner,
+      })
+      expect(warnings.join(' ')).toMatch(/already gone/)
+      const after = await getRecipe(getRepo(), url)
+      expect(after?.visibility ?? 'private').toBe('private')
+      expect(getPublication(id)).toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+})
+
+describe('rel NEW-M9 orphaned-publication startup sweep', () => {
+  it('retries an orphaned unpublish and drops the entry on success', async () => {
+    const fake = installFakePds()
+    try {
+      stagePublication('orphan-1')
+      signIn()
+      const session = loadSession()
+      const result = await sweepOrphanedPublications(session, new Set())
+      expect(result.orphaned).toEqual(['orphan-1'])
+      expect(result.unpublished).toEqual(['orphan-1'])
+      expect(result.stillLive).toEqual([])
+      expect(getPublication('orphan-1')).toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('leaves a live publication alone when its local recipe still exists', async () => {
+    const fake = installFakePds()
+    try {
+      const { id } = await publicRecipe()
+      stagePublication(id)
+      signIn()
+      const session = loadSession()
+      const result = await sweepOrphanedPublications(session, new Set([id]))
+      expect(result.orphaned).toEqual([])
+      expect(result.unpublished).toEqual([])
+      expect(fake.calls).not.toContain('com.atproto.repo.deleteRecord')
+      expect(getPublication(id)).not.toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('keeps the entry and reports still-live when the PDS does not answer', async () => {
+    const fake = installFakePdsFailing()
+    try {
+      stagePublication('orphan-1')
+      signIn()
+      const session = loadSession()
+      const result = await sweepOrphanedPublications(session, new Set())
+      expect(result.unpublished).toEqual([])
+      expect(result.stillLive).toEqual(['orphan-1'])
+      expect(result.warnings.join(' ')).toMatch(/still listed publicly/)
+      expect(getPublication('orphan-1')).not.toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('does not attempt an orphan under the wrong account', async () => {
+    const fake = installFakePds()
+    try {
+      stagePublication('orphan-1')
+      signInAs(OTHER_ACCT)
+      const session = loadSession()
+      const result = await sweepOrphanedPublications(session, new Set())
+      expect(result.unpublished).toEqual([])
+      expect(result.stillLive).toEqual(['orphan-1'])
+      expect(fake.calls).not.toContain('com.atproto.repo.deleteRecord')
+      expect(getPublication('orphan-1')).not.toBeNull()
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('signed out, orphans surface as still-live without any attempt', async () => {
+    const fake = installFakePds()
+    try {
+      stagePublication('orphan-1')
+      expect(loadSession()).toBeNull()
+      const result = await sweepOrphanedPublications(null, new Set())
+      expect(result.orphaned).toEqual(['orphan-1'])
+      expect(result.stillLive).toEqual(['orphan-1'])
+      expect(fake.calls).not.toContain('com.atproto.repo.deleteRecord')
+      expect(getPublication('orphan-1')).not.toBeNull()
     } finally {
       fake.restore()
     }

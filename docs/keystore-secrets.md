@@ -38,7 +38,12 @@ Dependency: `androidx.security:security-crypto:1.1.0-alpha07`. The
 API and does not compile against this plugin (verified: the first
 `assembleDebug` failed on `Unresolved reference 'MasterKey'` until
 the bump). 1.1.0 never went stable; alpha07 is the long-lived
-de-facto release most apps pin.
+de-facto release most apps pin. `set`/`remove` commit synchronously
+(`commit()`, M-NEW-3): resolve means on-disk — `apply()` was
+async-to-disk, so a force-stop after resolve but before the apply
+worker ran lost the write. `keys` reads key names from a plain
+metadata file, not from the encrypted store (L-NEW-6): enumerating
+the encrypted store would decrypt every secret just to list names.
 
 ### Evaluated alternatives
 
@@ -156,8 +161,17 @@ Per key, Keystore-authoritative and idempotent:
 
 1. Read the Keystore value `K` and the `localStorage` value `L`.
 2. If `K` exists: the mirror takes `K`; any `L` is stale and is
-   cleared. (A stale `L` can only come from a write that landed in
-   the Keystore before a kill skipped the clear.)
+   cleared — UNLESS `L` carries a pending-write marker
+   (`<key>.degraded-write`, an ISO timestamp). The old premise ("a
+   stale `L` can only come from a write that landed in the Keystore
+   before a kill skipped the clear") was FALSE, and this step used to
+   implement it: degraded mode produces exactly a newer `L` — a vault
+   rotation, JWT refresh, or credential rotation performed while the
+   Keystore was unavailable, with the Keystore still holding the old
+   value. Taking `K` and deleting that `L` silently undid the newer
+   write (M-NEW-4). A marked `L` that differs from `K` now wins: it
+   is written into the Keystore (verified by read-back) before `L`
+   is cleared. An unmarked `L` is still necessarily stale.
 3. Else if `L` exists: write `L` to the Keystore, verify by
    read-back equality, and only then clear `L` and populate the
    mirror. A failed write or a read-back mismatch reports
@@ -165,6 +179,18 @@ Per key, Keystore-authoritative and idempotent:
 4. Else: nothing to move (`absent`).
 5. A value written before init finished is authoritative from the
    mirror (`moved-early-write`).
+
+Writes also carry a write-through copy (N-B): `kv.setItem` writes the
+value to `localStorage` synchronously with a pending-write marker, and
+clears the copy once the Keystore write confirms. A failed Keystore
+write therefore leaves the value durable in `localStorage` instead of
+only in the in-memory mirror, and the next launch's migration moves it
+into the Keystore (the marker is what makes migration prefer it). The
+copy lives in plaintext `localStorage` only until the flush confirms —
+that transient plaintext window is the documented cost of surviving a
+kill in it. A persist failure is recorded in `lastPersistError`
+(`secretsStatus()`); a failed migration entry surfaces in the startup
+banner, and degraded mode shows a persistent banner (L-NEW-5).
 
 `initSecrets()` returns a per-key report
 (`moved` / `moved-early-write` / `already-secure` / `absent` /
@@ -191,7 +217,15 @@ app is the hardened path; the PWA keeps the documented
   locked or corrupt, device without backing): degraded mode.
   Secrets keep working from `localStorage` exactly as before, and
   the next launch with a working Keystore migrates them. The app
-  never breaks for a storage failure.
+  never breaks for a storage failure. The app now shows a persistent
+  banner while degraded (L-NEW-5) — the user is told their secrets
+  sit in plain storage, with the Backup panel as the mitigation —
+  and a migration that reports a per-key `failed` surfaces in the
+  startup banner instead of only in the console log. A Keystore
+  entry that becomes unreadable AFTER migration (legacy copy already
+  cleared) no longer mints a fresh identity: `getOrCreateIdentity`
+  throws `IdentityDamagedError` (H4) when the migration marker is
+  set and the identity key reads as absent from every source.
 - **App data cleared / uninstall / `pm clear`**: the
   `EncryptedSharedPreferences` file and the Keystore key are wiped
   together. Consequence: identity, vault, pair secrets, sessions,
@@ -200,10 +234,15 @@ app is the hardened path; the PWA keeps the documented
   There is no recovery from the device alone — this is inherent to
   device-bound keys with no rotation/recovery, and it is why the
   backup story below matters.
-- **Residual kill window**: a force-stop in the milliseconds
-  between a secret write and its Keystore flush loses that single
-  write. Identity creation awaits its flush; other writes flush
-  in order within milliseconds, and the emulator proofs await
+- **Residual kill window**: the native plugin commits synchronously
+  (`commit()`, M-NEW-3), so once `flushSecrets()` resolves the write
+  is on disk — the old "force-stop after resolve but before the apply
+  worker runs loses the write" window is closed. What remains is the
+  window between `kv.setItem` and the flush: a force-stop there loses
+  the Keystore write, but the write-through `localStorage` copy (N-B,
+  marker above) survives it, and the next launch's migration moves it
+  into the Keystore. Identity creation awaits its flush; other writes
+  flush in order within milliseconds, and the emulator proofs await
   `__ltSecrets.flush()` before any force-stop. The migration
   itself never has this window: it verifies read-back before
   clearing `localStorage`.

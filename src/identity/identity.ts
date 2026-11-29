@@ -18,7 +18,12 @@
  */
 import sodium from 'libsodium-wrappers'
 import { base58btcDecode, base58btcEncode, base64ToU8, u8ToBase64 } from './codec'
-import { flushSecrets, secretKv } from '../secrets/secretStore'
+import {
+  flushSecrets,
+  identityWasPreviouslySecure,
+  readSecureStoreRaw,
+  secretKv,
+} from '../secrets/secretStore'
 import {
   clearCorruptStore,
   noteCorruptStore,
@@ -92,7 +97,12 @@ export async function generateIdentity(): Promise<Identity> {
  * bytes (a key NAME, never key material).
  */
 export class IdentityDamagedError extends Error {
-  /** Quarantine key holding the preserved corrupt bytes. */
+  /**
+   * Quarantine key holding the preserved corrupt bytes — empty when
+   * there are no bytes to preserve (H4: the key is unreadable from
+   * every source, not present-but-corrupt). The UI only names a
+   * quarantine key when one exists.
+   */
   readonly quarantineKey: string
   /** Why the stored secret was judged corrupt (no key material). */
   readonly reason: string
@@ -124,7 +134,29 @@ export async function getOrCreateIdentity(
   kv: KeyValueStore = secretKv,
 ): Promise<Identity> {
   await cryptoReady()
-  const raw = kv.getItem(IDENTITY_SECRET_KEY)
+  let raw = kv.getItem(IDENTITY_SECRET_KEY)
+  if (!raw && kv === secretKv && (await identityWasPreviouslySecure())) {
+    // H4 (rel NEW-H3): the identity key was previously secured — a
+    // full migration ran on this device — but now reads as absent from
+    // every source: the Keystore entry became unreadable after
+    // migration cleared the legacy copy, or the Keystore is
+    // unavailable this launch with the legacy already cleared.
+    // Minting a fresh DID here is exactly what the H8
+    // damaged-identity block exists to prevent (friends address the
+    // old DID, sealed envelopes are undecryptable under a new key),
+    // so throw instead of minting. A live Keystore read is tried
+    // first: init may simply not have hydrated the mirror yet, in
+    // which case the value is still there and is used, not treated
+    // as damage. An explicit test kv never throws here — only the
+    // app's secret store carries the migration marker.
+    raw = await readSecureStoreRaw(IDENTITY_SECRET_KEY)
+    if (!raw) {
+      throw new IdentityDamagedError(
+        '',
+        'identity key was previously stored securely but can no longer be read from any source',
+      )
+    }
+  }
   if (raw) {
     let secretKey: Uint8Array | null = null
     let reason: string | null = null

@@ -16,17 +16,21 @@
 
 export type StartupFailureKind =
   | 'secrets-migration'
+  | 'secrets-degraded'
   | 'automerge-migration'
   | 'index-cleanup'
   | 'identity-setup'
   | 'received-shares-import'
   | 'friends-sweep'
   | 'rejoin-shares'
+  | 'orphaned-publications'
   | 'local-api-start'
 
 const NOTICES: Record<StartupFailureKind, string> = {
   'secrets-migration':
     "Your saved secrets couldn't be checked at startup — they still work from this device's storage, but a damaged entry may not have been moved to secure storage yet.",
+  'secrets-degraded':
+    "Your device's secure storage isn't available, so your identity key, vault, and pair secrets are stored as plain text on this device. Open Backup & restore to make an encrypted backup.",
   'automerge-migration':
     "The old-cookbook recovery couldn't run at startup — your current recipes are unaffected, and it will try again next launch.",
   'index-cleanup':
@@ -39,6 +43,8 @@ const NOTICES: Record<StartupFailureKind, string> = {
     "Shared recipes couldn't be re-checked at startup — a friend may still see an older version until the next refresh.",
   'rejoin-shares':
     "Shared recipes couldn't be reconnected at startup — peers will reconnect when you open a shared recipe.",
+  'orphaned-publications':
+    'A recipe you deleted is still listed publicly — its public copy could not be removed. Sign in under Publishing and try again.',
   'local-api-start':
     "The on-device API couldn't start — third-party apps on this device can't reach Longtable right now.",
 }

@@ -712,6 +712,11 @@ export async function unpublishRecipe(
   }
   let anyDeleted = false
   let allResolved = true
+  // M-NEW-5: the publication's DID when a delete 404'd under a
+  // different DID (the guard below). The generic throws beneath would
+  // otherwise report "the server did not answer" for a server that
+  // answered — with a 404 for the wrong account.
+  let wrongAccountDid: string | null = null
   for (const pdsUrl of targets) {
     // The passed client already speaks the session PDS (and carries
     // the caller's fetch, e.g. a test fake); a different stored PDS
@@ -731,6 +736,21 @@ export async function unpublishRecipe(
       const status = (e as { status?: number }).status
       const name = (e as { error?: string }).error
       if (status === 404 || name === 'RecordNotFound') {
+        // M-NEW-5: a 404 under a DID that differs from the
+        // publication's DID is NOT "already gone" — the delete went
+        // to the wrong account's repo, so the real record may still
+        // be live under its own DID. Leave the entry unresolved (the
+        // throw below keeps the registry entry) instead of dropping
+        // the only record of the live copy.
+        if (pub && session.did !== pub.did) {
+          allResolved = false
+          wrongAccountDid = pub.did
+          warnings.push(
+            'The public copy could not be removed: the account signed in now ' +
+              `(${session.did}) is not the account it was published under (${pub.did}).`,
+          )
+          continue
+        }
         if (pdsUrl === storedPds) {
           warnings.push(
             'The record was already gone from the publishing server it was published to.',
@@ -746,6 +766,13 @@ export async function unpublishRecipe(
       )
     }
   }
+  if (wrongAccountDid !== null && !anyDeleted) {
+    throw new Error(
+      'The public copy could not be removed: the account signed in now ' +
+        `(${session.did}) is not the account it was published under (${wrongAccountDid}). ` +
+        'The local entry was kept so the removal can be retried.',
+    )
+  }
   if (!anyDeleted && !allResolved) {
     throw new Error(
       'Could not remove the public record — the publishing server did not answer. The local entry was kept so the removal can be retried.',
@@ -759,4 +786,71 @@ export async function unpublishRecipe(
   dropPublication(recipeId, kv as PublicKv)
   saveSession(session, kv as PublicKv)
   return { pdsUrlsAttempted: targets, warnings }
+}
+
+export interface OrphanSweepResult {
+  /** Registry entries whose local recipe is gone. */
+  orphaned: string[]
+  /** Orphans whose public record was removed (registry entry dropped). */
+  unpublished: string[]
+  /** Orphans still live (or unconfirmed): the entry is kept, retry later. */
+  stillLive: string[]
+  /** Plain-language warnings for the still-live ones. */
+  warnings: string[]
+}
+
+/**
+ * Startup sweep (rel NEW-M9): retry unpublishes for registry entries
+ * whose local recipe is gone — the failed-unpublish + local-delete
+ * case, where the PDS record stays live after a delete the user
+ * believes completed. Only orphans are touched: an entry whose local
+ * recipe still exists is a live publication, not a retry candidate.
+ * An orphan is retried only under the account that published it; a
+ * wrong-account or signed-out orphan is reported still-live (its
+ * entry kept) instead of attempted. Never throws: every per-entry
+ * failure lands in `stillLive`.
+ */
+export async function sweepOrphanedPublications(
+  session: AtprotoSession | null,
+  localRecipeIds: ReadonlySet<string>,
+  kv: KeyValueStore = localStorageSafe(),
+): Promise<OrphanSweepResult> {
+  const pubs = loadPublications(kv as PublicKv)
+  const orphaned = Object.keys(pubs).filter((id) => !localRecipeIds.has(id))
+  const unpublished: string[] = []
+  const stillLive: string[] = []
+  const warnings: string[] = []
+  if (!session) {
+    // Signed out: nothing can be attempted, but the orphans are
+    // still-live public records — surface them, don't drop them.
+    stillLive.push(...orphaned)
+  } else {
+    const client = new AtprotoClient(session.pdsUrl, {
+      onSessionRefresh: (s) => saveSession(s, kv as PublicKv),
+    })
+    for (const id of orphaned) {
+      const pub = pubs[id]
+      // M-NEW-5: never attempt a delete under the wrong account —
+      // it would 404 and (without the guard above) drop the entry.
+      if (pub && session.did !== pub.did) {
+        stillLive.push(id)
+        continue
+      }
+      try {
+        await unpublishRecipe(client, session, id, kv)
+        unpublished.push(id)
+      } catch (e) {
+        console.warn('orphaned unpublish retry failed', id, e)
+        stillLive.push(id)
+      }
+    }
+  }
+  if (stillLive.length > 0) {
+    warnings.push(
+      `${stillLive.length} deleted ${stillLive.length === 1 ? 'recipe is' : 'recipes are'} ` +
+        `still listed publicly — the public ${stillLive.length === 1 ? 'copy' : 'copies'} could not be removed. ` +
+        'Sign in under Publishing and try again, or delete the record from the publishing account.',
+    )
+  }
+  return { orphaned, unpublished, stillLive, warnings }
 }

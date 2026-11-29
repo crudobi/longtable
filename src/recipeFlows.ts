@@ -71,6 +71,35 @@ export class PublicCopyLiveError extends Error {
   }
 }
 
+/**
+ * Thrown by applyVisibilityFlow / performDeleteFlow when a recipe with
+ * a live public record is narrowed or deleted while signed in as a
+ * DIFFERENT publishing account than the one that published it
+ * (M-NEW-5). Same refusal shape as PublicCopyLiveError, but the fix is
+ * not "sign in" — it is "sign in AS the publishing account": the
+ * message names that account's DID, since the registry holds no
+ * handle for it. Refused before any mutation, like the signed-out
+ * case — attempting the delete under the wrong DID would 404 (treated
+ * as "already gone") and drop the only record of the live copy.
+ */
+export class WrongAccountError extends Error {
+  /** The account DID the public copy is listed under. */
+  readonly publicationDid: string
+  /** The account DID currently signed in. */
+  readonly sessionDid: string
+  constructor(publicationDid: string, sessionDid: string) {
+    super(
+      `The public copy is listed under ${publicationDid} — the account ` +
+        `signed in now (${sessionDid}) is different, so it can't be ` +
+        `removed. Sign in as ${publicationDid} under Publishing and try ` +
+        `again; nothing was changed and the public copy stays live until then.`,
+    )
+    this.name = 'WrongAccountError'
+    this.publicationDid = publicationDid
+    this.sessionDid = sessionDid
+  }
+}
+
 export interface FlowContext {
   identity: Identity | null
   /**
@@ -153,7 +182,16 @@ export async function performDeleteFlow(id: string, ctx: FlowContext): Promise<s
   // H5 (Wave 6B): refuse before ANY mutation — unsharing friends or
   // leaving the P2P room first would leave a half-deleted recipe
   // behind a refused delete.
-  if (publicationOf(id, ctx) && !loadSession()) throw new PublicCopyLiveError()
+  const publication = publicationOf(id, ctx)
+  const session = loadSession()
+  if (publication && !session) throw new PublicCopyLiveError()
+  // M-NEW-5: a session is present but it is the WRONG account — the
+  // public copy is listed under a different DID. Refuse, like the
+  // signed-out case: deleting under this DID would 404 (read as
+  // "already gone") and drop the only record of the live copy.
+  if (publication && session && session.did !== publication.did) {
+    throw new WrongAccountError(publication.did, session.did)
+  }
   // Strip friends-only shares of this recipe from friends' channels.
   // A successful unshare writes a signed tombstone per channel (H6);
   // the recall lands when each friend next syncs — that limit is itself
@@ -170,17 +208,21 @@ export async function performDeleteFlow(id: string, ctx: FlowContext): Promise<s
     }
   }
   // If it was published publicly, remove the ATProto record first. A
-  // session is guaranteed here: the signed-out case threw above.
+  // session is guaranteed here: the signed-out case threw above, and
+  // the wrong-account case threw too.
   if (publicationOf(id, ctx)) {
-    const session = loadSession()
     if (session) {
-      await unpublishRecipe(new AtprotoClient(session.pdsUrl), session, id).catch(
-        (e) => {
-          console.warn('unpublish failed', e)
-          problems.push('the public copy')
-          ctx.onRemoteProblem?.('the public copy')
-        },
-      )
+      try {
+        // L-NEW-15: unpublishRecipe's warnings are flow warnings, not
+        // discardable — the "already gone" warning is the one signal
+        // that would have exposed a wrong-session 404.
+        const res = await unpublishRecipe(new AtprotoClient(session.pdsUrl), session, id)
+        warnings.push(...res.warnings)
+      } catch (e) {
+        console.warn('unpublish failed', e)
+        problems.push('the public copy')
+        ctx.onRemoteProblem?.('the public copy')
+      }
     }
   }
   // P2P (H1/H7): leave the room BEFORE the doc is wiped, so the provider
@@ -254,10 +296,18 @@ export async function applyVisibilityFlow(
       // caller, so nothing has moved when this lands.
       throw new PublicCopyLiveError()
     }
+    // M-NEW-5: signed in as the wrong account — refuse with the
+    // account to sign in as, before any delete is attempted.
+    if (session.did !== publication.did) {
+      throw new WrongAccountError(publication.did, session.did)
+    }
     const client = new AtprotoClient(session.pdsUrl, {
       onSessionRefresh: (s) => saveSession(s),
     })
-    await unpublishRecipe(client, session, id)
+    // L-NEW-15: the unpublish warnings ride the flow warnings (the
+    // flip lands, but the caller is told what the PDS said).
+    const res = await unpublishRecipe(client, session, id)
+    warnings.push(...res.warnings)
   }
   // P2P (H-N2): narrowing to private or friends-only leaves the plaintext
   // room — QR guests would otherwise keep receiving live edits forever.

@@ -29,7 +29,7 @@ import { recordReceivedProvenance } from '../friends/provenance'
 import type { ImportProvenance } from '../importers/contract'
 import { friendlyError } from '../friendlyError'
 import { getPublication } from '../public/publish'
-import { PublicCopyLiveError } from '../recipeFlows'
+import { PublicCopyLiveError, WrongAccountError } from '../recipeFlows'
 import type {
   Recipe,
   RecipeInput,
@@ -346,8 +346,11 @@ export function createLocalApiHost(hooks: LocalApiHostHooks = {}): LocalApiHost 
         } catch (e) {
           // H5 (Wave 6B): the UI flow refused the delete — a live
           // public record and no session to take it down. A refusal,
-          // not a server failure: 422, nothing deleted.
-          if (e instanceof PublicCopyLiveError) throw new LocalApiError(422, e.message)
+          // not a server failure: 422, nothing deleted. M-NEW-5: the
+          // wrong-account refusal maps the same way.
+          if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
+            throw new LocalApiError(422, e.message)
+          }
           throw e
         }
       } else {
@@ -381,12 +384,14 @@ export function createLocalApiHost(hooks: LocalApiHostHooks = {}): LocalApiHost 
         return { warnings, publicRecord: readPublicRecord(id) }
       } catch (e) {
         if (e instanceof LocalApiError) throw e
-        if (e instanceof PublicCopyLiveError) {
+        if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
           // H5 (Wave 6B): the UI flow refused the flip — a live public
           // record and no session to take it down. A refusal, not a
           // server failure: 422 with the recipe as it stands (still
           // public, public copy still listed), so the caller can sign
-          // in and retry the same call idempotently.
+          // in and retry the same call idempotently. M-NEW-5: the
+          // wrong-account refusal maps the same way (sign in as the
+          // publishing account and retry).
           const current = await host.getRecipe(id).catch(() => null)
           const publicRecord = readPublicRecord(id)
           const changed = current
