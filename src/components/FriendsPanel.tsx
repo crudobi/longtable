@@ -18,6 +18,7 @@ import {
   extractManualBlob,
   isManualSdpSupported,
   manualOfferLink,
+  takeStashedManualOffer,
   MANUAL_OFFER_HASH_PARAM,
   type ManualSdpSession,
 } from '../friends/manualSdp'
@@ -111,20 +112,31 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   // (`#lt-manual-offer=<blob>`). Pick it up into the manual-answer
   // box when the panel opens, then clear the hash so the blob — which
   // carries the pair secret — does not linger in the URL bar.
+  // L-NEW-13: main.tsx usually stashes the blob in sessionStorage
+  // and clears the hash at startup already — the hash branch below
+  // covers a panel opened with the hash still present, and the
+  // sessionStorage branch picks up the stashed blob otherwise.
   useEffect(() => {
     if (typeof window === 'undefined') return
     const hash = window.location.hash
-    if (!hash.includes(`#${MANUAL_OFFER_HASH_PARAM}=`)) return
-    setManualOfferInput(extractManualBlob(hash))
-    setManualMode('answer')
-    try {
-      window.history.replaceState(
-        null,
-        '',
-        window.location.pathname + window.location.search,
-      )
-    } catch {
-      // The hash stays, but the blob is still usable from the box.
+    if (hash.includes(`#${MANUAL_OFFER_HASH_PARAM}=`)) {
+      setManualOfferInput(extractManualBlob(hash))
+      setManualMode('answer')
+      try {
+        window.history.replaceState(
+          null,
+          '',
+          window.location.pathname + window.location.search,
+        )
+      } catch {
+        // The hash stays, but the blob is still usable from the box.
+      }
+      return
+    }
+    const stashed = takeStashedManualOffer()
+    if (stashed) {
+      setManualOfferInput(stashed)
+      setManualMode('answer')
     }
   }, [])
 

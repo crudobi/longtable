@@ -3,6 +3,13 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import './styles.css'
 import { initSecrets } from './secrets/secretStore'
+import { stashManualOfferFromHash } from './friends/manualSdp'
+
+// L-NEW-13: a manual-offer link opens the app with the offer in the
+// URL hash — stash the blob in sessionStorage and clear the hash
+// before first render, so the pair secret does not linger in the URL
+// bar while the user navigates to the Friends panel.
+stashManualOfferFromHash()
 
 // Wave 3 (Keystore): hydrate the secrets mirror BEFORE first render.
 // The secret store is async (Keystore) behind a sync in-memory mirror,

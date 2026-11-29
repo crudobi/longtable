@@ -69,6 +69,7 @@ import {
 } from '../identity/identity'
 import { secretKv } from '../secrets/secretStore'
 import {
+  assertInviteNotExpired,
   buildMyHello,
   finalizePairing,
   isInviteUsed,
@@ -105,6 +106,15 @@ export const MANUAL_SDP_DATA_CHANNEL_LABEL = 'longtable-pair'
  * pairing timeout (pair() has its own 90 s default, like runPairing).
  */
 export const MANUAL_SDP_ICE_TIMEOUT_MS = 10000
+
+/**
+ * How long pair() waits for the data channel to open before giving
+ * up (L-NEW-11). The human copy-paste round-trip — offer to the
+ * guest, answer back to the offerer — happens before the channel can
+ * open, so this clock is deliberately long; the 90 s hello clock
+ * starts only once the channel is open.
+ */
+export const MANUAL_SDP_CHANNEL_TIMEOUT_MS = 10 * 60 * 1000
 
 const OFFER_ERROR =
   'That manual offer is not valid — ask your friend to copy it again.'
@@ -176,6 +186,59 @@ export function manualOfferLink(offerText: string, base = ''): string {
       ? `${window.location.origin}${window.location.pathname}`
       : '')
   return `${origin}#${MANUAL_OFFER_HASH_PARAM}=${offerText}`
+}
+
+/**
+ * sessionStorage key holding a manual-offer blob stashed at startup
+ * (L-NEW-13). The blob carries the pair secret, so it is single-use:
+ * taken once by the Friends panel, then removed.
+ */
+export const MANUAL_OFFER_SESSION_KEY = 'longtable:manual-offer'
+
+/**
+ * Startup (main.tsx): a manual-offer link opens the app with the
+ * offer in the URL hash. Stash the blob in sessionStorage and clear
+ * the hash immediately, so the pair secret does not linger in the URL
+ * bar while the user navigates to the Friends panel. Returns the
+ * blob, or null when there is no offer in the hash.
+ */
+export function stashManualOfferFromHash(): string | null {
+  if (typeof window === 'undefined') return null
+  const hash = window.location.hash
+  if (!hash.includes(`#${MANUAL_OFFER_HASH_PARAM}=`)) return null
+  const blob = extractManualBlob(hash)
+  if (!blob) return null
+  try {
+    window.sessionStorage.setItem(MANUAL_OFFER_SESSION_KEY, blob)
+  } catch {
+    // Storage unavailable — the hash stays usable from the box.
+    return blob
+  }
+  try {
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search,
+    )
+  } catch {
+    // The hash stays, but the blob is stashed too.
+  }
+  return blob
+}
+
+/**
+ * Friends panel fallback: take the startup-stashed offer blob, if
+ * any (single-use — it is removed from storage on read).
+ */
+export function takeStashedManualOffer(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const blob = window.sessionStorage.getItem(MANUAL_OFFER_SESSION_KEY)
+    if (blob) window.sessionStorage.removeItem(MANUAL_OFFER_SESSION_KEY)
+    return blob
+  } catch {
+    return null
+  }
 }
 
 /** Decode a pasted offer (blob or link) — validates the invite inside it. */
@@ -344,6 +407,9 @@ export async function exchangeHelloOverChannel(
   opts: RunPairingOptions = {},
 ): Promise<FriendRecord> {
   await cryptoReady()
+  // L-NEW-14: re-check expiry at pairing time — the invite may have
+  // expired between minting and the channel opening.
+  assertInviteNotExpired(invite)
   // M8: refuse a malformed pair secret before deriving anything from it.
   validatePairSecret(invite.pairSecret)
   const pairId = await pairIdFor(invite.pairSecret)
@@ -523,6 +589,7 @@ export interface ManualSdpSession {
     kv?: KeyValueStore,
     timeoutMs?: number,
     opts?: RunPairingOptions,
+    channelTimeoutMs?: number,
   ): Promise<FriendRecord>
   /**
    * Offerer only: apply the answer SDP the guest copied back
@@ -532,7 +599,9 @@ export interface ManualSdpSession {
   close(): void
 }
 
-class ManualSession implements ManualSdpSession {
+// Exported for tests: pair() runs over fake data channels in Node
+// (no RTCPeerConnection there).
+export class ManualSession implements ManualSdpSession {
   readonly role: 'offerer' | 'answerer'
   readonly invite: FriendInvitePayload
   readonly offerText?: string
@@ -570,11 +639,13 @@ class ManualSession implements ManualSdpSession {
     kv: KeyValueStore = secretKv,
     timeoutMs = 90000,
     opts: RunPairingOptions = {},
+    channelTimeoutMs = MANUAL_SDP_CHANNEL_TIMEOUT_MS,
   ): Promise<FriendRecord> {
-    // One deadline for the whole pairing: waiting for the data
-    // channel and exchanging hellos share it.
-    const deadline = Date.now() + timeoutMs
-    const dc = await this.awaitChannel(Math.max(0, deadline - Date.now()))
+    // L-NEW-11: split deadlines — the channel-open wait gets its own
+    // long clock (the human copy-paste round-trip happens before the
+    // channel can open), and the hello clock starts fresh once the
+    // channel is open instead of sharing the same 90 s.
+    const dc = await this.awaitChannel(channelTimeoutMs)
     const channel = dataChannelHelloChannel(dc)
     try {
       return await exchangeHelloOverChannel(
@@ -584,7 +655,7 @@ class ManualSession implements ManualSdpSession {
         this.invite,
         this.role === 'answerer' ? this.invite.did : null,
         kv,
-        Math.max(0, deadline - Date.now()),
+        timeoutMs,
         this.role === 'answerer'
           ? {
               ...opts,

@@ -25,9 +25,12 @@ vi.mock('y-webrtc', () => ({
 }))
 
 import {
+  SHARES_KEY,
   destroyAllShareProviders,
   getShare,
+  hasShareProvider,
   joinShare,
+  leaveShare,
   onShareUpdate,
   parseSharePayload,
   roomForRecipe,
@@ -37,7 +40,14 @@ import {
 import { getOrCreateDoc, getRepo } from '../store/repo'
 import { RECIPE_MAP, memoryStore } from '../store/recipes'
 import { getRecipeProvenance } from '../friends/provenance'
-import { applyVisibilityFlow } from '../recipeFlows'
+import { applyVisibilityFlow, performDeleteFlow } from '../recipeFlows'
+import {
+  memoryLocalStore,
+  resetSecretStoreForTests,
+  secretKv,
+  type LocalStore,
+  type SecretBackend,
+} from '../secrets/secretStore'
 
 function mkLocalStorage(): Storage {
   const m = new Map<string, string>()
@@ -518,4 +528,85 @@ describe('joinShare fresh-GUID binding', () => {
     const doc = await getOrCreateDoc(getRepo(), id)
     expect(doc.getMap(RECIPE_MAP).size).toBe(0)
   })
+})
+
+// N-E: the shares list lives in secretKv, whose local layer is the
+// store the secret store captured at module import — not
+// globalThis.localStorage (this file's beforeEach replaces that).
+// Damage the list through the store itself: reset the singleton onto a
+// fresh local store with a never-available Keystore (degraded mode —
+// values live in local), share a recipe, then drop the mirror's copy
+// and write damaged bytes straight into the local store secretKv reads.
+class NeverAvailableBackend implements SecretBackend {
+  async isAvailable(): Promise<boolean> {
+    return false
+  }
+  async get(): Promise<string | null> {
+    return null
+  }
+  async set(): Promise<void> {}
+  async remove(): Promise<void> {}
+  async keys(): Promise<string[]> {
+    return []
+  }
+}
+
+async function shareThenDamageList(
+  id: string,
+  title: string,
+): Promise<LocalStore> {
+  const local = memoryLocalStore()
+  resetSecretStoreForTests(new NeverAvailableBackend(), local)
+  await seedDoc(id, title)
+  await shareRecipe(id, title, 'wss://test:4444')
+  expect(getShare(id)).toBeDefined()
+  // Drop the mirror's copy (secretKv.removeItem clears mirror + local),
+  // then write damaged bytes straight into the local store.
+  secretKv.removeItem(SHARES_KEY)
+  local.setItem(SHARES_KEY, '{not json')
+  return local
+}
+
+describe('concurrent joins + corrupt share list (Wave 8)', () => {
+  it('two concurrent joinShare calls build exactly one provider (D4)', async () => {
+    const srcId = freshId()
+    const snapshot = await snapshotOf(srcId, 'Raced')
+    const payload: SharePayload = {
+      v: 1,
+      room: roomForRecipe(srcId),
+      signaling: 'wss://test:4444',
+      recipeId: srcId,
+      title: 'Raced',
+      snapshot,
+    }
+    await Promise.all([joinShare(payload), joinShare(payload)])
+    expect(providerCalls).toHaveLength(1)
+    expect(getShare(srcId)).toBeDefined()
+  })
+
+  it('leaveShare reports false when the saved share list is damaged (N-E)', async () => {
+    const id = freshId()
+    const local = await shareThenDamageList(id, 'Hosted')
+    expect(leaveShare(id)).toBe(false)
+    expect(hasShareProvider(roomForRecipe(id))).toBe(false)
+    // The damaged bytes are preserved, not wiped.
+    expect(local.getItem(SHARES_KEY)).toBe('{not json')
+  })
+
+  it('delete warns when the share record cannot be removed (N-E)', async () => {
+    const id = freshId()
+    await shareThenDamageList(id, 'Hosted')
+    const warnings = await performDeleteFlow(id, { identity: null })
+    expect(warnings.join(' ')).toMatch(/share record could not be removed/)
+    expect(getShare(id)).toBeUndefined()
+  })
+
+  // No test for the visibility-flip warning (N-E):
+  // applyVisibilityFlow only calls leaveShare when getShare says the
+  // recipe is shared, and getShare and deleteShareRecord read the same
+  // store — a list damaged enough to fail the removal already reads as
+  // unshared, so the flip never reaches leaveShare. The warning stays
+  // as defense-in-depth for a store that degrades between the two
+  // reads; the boolean plumbing it guards is covered by the delete
+  // test above.
 })

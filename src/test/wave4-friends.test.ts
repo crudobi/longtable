@@ -1285,3 +1285,17 @@ describe('H4 re-share provenance', () => {
     expect(getRecipeProvenance(localId, kv)?.ownerDid).toBe(owner.did)
   })
 })
+
+describe('runPairing invite expiry re-check (L-NEW-14)', () => {
+  it('refuses an invite that expired after minting', async () => {
+    const alice = await identityFromSeed(seed(41))
+    const invite = await createFriendInvite(alice, 'Alice', 'wss://test:4444')
+    const expired = {
+      ...invite,
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    }
+    await expect(
+      runPairing(alice, 'Alice', expired, null, memoryStore(), 10000),
+    ).rejects.toThrow(/expired/)
+  })
+})

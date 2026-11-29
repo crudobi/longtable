@@ -349,29 +349,32 @@ function saveShare(rec: ShareRecord): void {
 }
 
 /**
- * Remove the saved share record for a recipe, if one exists. When the
- * stored list is corrupt the record is unreadable anyway and the room
- * is already dead (leaveShare destroys the provider first), so the
- * refusal is logged, not thrown — leaveShare never throws for a
- * missing share, and the corrupt bytes stay preserved.
+ * Remove the saved share record for a recipe, if one exists. Returns
+ * whether the record is gone afterwards (N-E): false when the removal
+ * was refused — the stored list is corrupt, so the record is
+ * unreadable but the bytes stay preserved, and a later restore could
+ * bring the record back. The refusal is logged, not thrown —
+ * leaveShare never throws for a missing share.
  */
-function deleteShareRecord(recipeId: string): void {
+function deleteShareRecord(recipeId: string): boolean {
   const shares = loadShares().filter((s) => s.recipeId !== recipeId)
   try {
     assertStoreWritable(SHARES_KEY)
     secretKv.setItem(SHARES_KEY, JSON.stringify(shares))
+    return true
   } catch (e) {
     if (e instanceof CorruptStoreError) {
       console.warn(
         'share record not removed: the saved share list is damaged — ' +
           'restore from an encrypted backup to recover it',
       )
-      return
+      return false
     }
     /* storage unavailable — the provider is already dead (leaveShare
        destroys it before this runs), and rejoinShares re-reads storage,
        so a record that cannot be removed here can only come back if
        storage starts working again with the stale record still in it */
+    return false
   }
 }
 
@@ -396,16 +399,31 @@ export function peerCount(room: string): number {
   return Math.max(0, p.awareness.getStates().size - 1)
 }
 
+// In-flight room joins (D4): two concurrent joins for one room must
+// share one provider build, not race past the `providers.get` check
+// and create two providers (the first would leak — leaveShare only
+// destroys the one in the map).
+const joiningRooms = new Map<string, Promise<WebrtcProviderType>>()
+
+// In-flight joinShare attempts (D4), keyed by recipe id. This is the
+// first layer: a second concurrent join for one recipe shares the first
+// attempt instead of tripping the fresh-GUID check on the doc the first
+// call's snapshot apply just filled in.
+const joiningShares = new Map<string, Promise<void>>()
+
 async function joinRoom(
   room: string,
   doc: Y.Doc,
   signaling: string,
   secret?: string,
 ): Promise<WebrtcProviderType> {
-  let p = providers.get(room)
-  if (!p) {
+  const existing = providers.get(room)
+  if (existing) return existing
+  const inFlight = joiningRooms.get(room)
+  if (inFlight) return inFlight
+  const joining = (async () => {
     const { WebrtcProvider } = await import('y-webrtc')
-    p = new WebrtcProvider(room, doc, {
+    const p = new WebrtcProvider(room, doc, {
       // Rendezvous list: this share's signaling first, then every hub in
       // the registry — peers find each other on ANY live hub (Phase 4).
       signaling: getSignalingUrls(signaling),
@@ -422,8 +440,16 @@ async function joinRoom(
     })
     providers.set(room, p)
     doc.on('update', handleDocUpdate)
+    return p
+  })()
+  joiningRooms.set(room, joining)
+  try {
+    return await joining
+  } finally {
+    if (joiningRooms.get(room) === joining) {
+      joiningRooms.delete(room)
+    }
   }
-  return p
 }
 
 /**
@@ -459,7 +485,13 @@ export function destroyAllShareProviders(): void {
  * teardown is best-effort (destroy() on a live provider does not throw,
  * and a dead one is already gone).
  */
-export function leaveShare(recipeId: string): void {
+/**
+ * Leave a share: destroy the provider and remove the saved record.
+ * Returns whether the record is gone afterwards (N-E) — false when
+ * the removal was refused (damaged share list), so callers can warn
+ * instead of reporting success. The room is left either way.
+ */
+export function leaveShare(recipeId: string): boolean {
   const room = roomForRecipe(recipeId)
   const p = providers.get(room)
   if (p) {
@@ -481,7 +513,7 @@ export function leaveShare(recipeId: string): void {
       /* ignore */
     }
   }
-  deleteShareRecord(recipeId)
+  return deleteShareRecord(recipeId)
 }
 
 /**
@@ -584,6 +616,37 @@ async function waitForContent(doc: Y.Doc, timeoutMs: number): Promise<void> {
 }
 
 export async function joinShare(
+  payload: SharePayload,
+  opts: {
+    contentTimeoutMs?: number
+    /**
+     * Store the provenance record reads/writes (H5). Defaults to the
+     * app's secret store — the same store the H4 gates read. Tests
+     * pass their injected store here.
+     */
+    kv?: KeyValueStore
+  } = {},
+): Promise<void> {
+  // D4: two concurrent joins for one recipe share one attempt. The
+  // dedup must sit here, above getOrCreateDoc — the first call's
+  // snapshot apply makes the shared doc non-empty, so a second call
+  // that runs past the fresh-GUID check would refuse a join that is
+  // already in progress. (joinRoom's own dedup below is the second
+  // layer, for callers that reach the room directly.)
+  const inFlight = joiningShares.get(payload.recipeId)
+  if (inFlight) return inFlight
+  const joining = doJoinShare(payload, opts)
+  joiningShares.set(payload.recipeId, joining)
+  try {
+    await joining
+  } finally {
+    if (joiningShares.get(payload.recipeId) === joining) {
+      joiningShares.delete(payload.recipeId)
+    }
+  }
+}
+
+async function doJoinShare(
   payload: SharePayload,
   opts: {
     contentTimeoutMs?: number

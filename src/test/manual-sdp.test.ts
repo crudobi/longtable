@@ -63,7 +63,11 @@ import {
   extractManualBlob,
   isManualSdpSupported,
   manualOfferLink,
+  ManualSession,
+  MANUAL_OFFER_SESSION_KEY,
   MANUAL_SDP_BLOB_MAX_CHARS,
+  stashManualOfferFromHash,
+  takeStashedManualOffer,
   type HelloChannel,
 } from '../friends/manualSdp'
 import { memoryStore } from '../store/recipes'
@@ -545,5 +549,195 @@ describe('WebRTC availability boundary (Node has none)', () => {
     await expect(
       acceptManualOffer(encodeManualOffer(FAKE_SDP, invite)),
     ).rejects.toThrow(/WebRTC/)
+  })
+})
+
+describe('exchangeHelloOverChannel invite expiry re-check (L-NEW-14)', () => {
+  it('refuses an invite that expired after minting', async () => {
+    const { alice, invite } = await makeInvite()
+    const expired = {
+      ...invite,
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    }
+    const [chA] = createLoopbackHelloChannels()
+    await expect(
+      exchangeHelloOverChannel(chA, alice, 'Alice', expired, null, memoryStore(), 10000),
+    ).rejects.toThrow(/expired/)
+  })
+})
+
+describe('manual-offer startup stash (L-NEW-13)', () => {
+  // Fake window: the helpers only touch location.hash, history.replaceState,
+  // and sessionStorage.
+  function makeFakeWindow(hash: string) {
+    const store = new Map<string, string>()
+    let currentHash = hash
+    const replaced: string[] = []
+    const win = {
+      location: {
+        get hash() {
+          return currentHash
+        },
+        pathname: '/index.html',
+        search: '',
+      },
+      history: {
+        replaceState: (_state: unknown, _title: string, url: string) => {
+          replaced.push(url)
+          const i = url.indexOf('#')
+          currentHash = i >= 0 ? url.slice(i) : ''
+        },
+      },
+      sessionStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+        removeItem: (k: string) => void store.delete(k),
+      },
+    }
+    return { win, store, replaced, get hash() { return currentHash } }
+  }
+
+  function setWindow(win: unknown) {
+    ;(globalThis as Record<string, unknown>).window = win
+  }
+
+  function clearWindow() {
+    delete (globalThis as Record<string, unknown>).window
+  }
+
+  it('stashes the offer blob and clears the hash', async () => {
+    const { invite } = await makeInvite()
+    const blob = encodeManualOffer(FAKE_SDP, invite)
+    const fake = makeFakeWindow(`#lt-manual-offer=${blob}`)
+    setWindow(fake.win)
+    try {
+      expect(stashManualOfferFromHash()).toBe(blob)
+      expect(fake.store.get(MANUAL_OFFER_SESSION_KEY)).toBe(blob)
+      expect(fake.hash).toBe('')
+      expect(fake.replaced).toEqual(['/index.html'])
+    } finally {
+      clearWindow()
+    }
+  })
+
+  it('stashes nothing when there is no offer in the hash', () => {
+    const fake = makeFakeWindow('#other')
+    setWindow(fake.win)
+    try {
+      expect(stashManualOfferFromHash()).toBeNull()
+      expect(fake.store.size).toBe(0)
+      expect(fake.replaced).toEqual([])
+    } finally {
+      clearWindow()
+    }
+  })
+
+  it('takeStashedManualOffer returns the blob once, then nothing', async () => {
+    const { invite } = await makeInvite()
+    const blob = encodeManualOffer(FAKE_SDP, invite)
+    const fake = makeFakeWindow(`#lt-manual-offer=${blob}`)
+    setWindow(fake.win)
+    try {
+      expect(stashManualOfferFromHash()).toBe(blob)
+      expect(takeStashedManualOffer()).toBe(blob)
+      expect(takeStashedManualOffer()).toBeNull()
+      expect(fake.store.has(MANUAL_OFFER_SESSION_KEY)).toBe(false)
+    } finally {
+      clearWindow()
+    }
+  })
+
+  it('both helpers return null with no window', () => {
+    clearWindow()
+    expect(stashManualOfferFromHash()).toBeNull()
+    expect(takeStashedManualOffer()).toBeNull()
+  })
+})
+
+/**
+ * Fake RTCDataChannel pair for pair() tests: messages deliver async,
+ * and inbound messages buffer until onmessage is set — a hello sent
+ * before the peer's wrapper exists must not be lost.
+ */
+class FakeDataChannel {
+  readyState = 'open'
+  onopen: (() => void) | null = null
+  private peer: FakeDataChannel | null = null
+  private pendingInbound: string[] = []
+  private cb: ((e: { data: string }) => void) | null = null
+
+  set onmessage(cb: ((e: { data: string }) => void) | null) {
+    this.cb = cb
+    for (const msg of this.pendingInbound.splice(0)) cb?.({ data: msg })
+  }
+
+  get onmessage() {
+    return this.cb
+  }
+
+  link(peer: FakeDataChannel) {
+    this.peer = peer
+  }
+
+  send(msg: string) {
+    const peer = this.peer
+    if (!peer) return
+    setTimeout(() => peer.receive(msg), 0)
+  }
+
+  receive(msg: string) {
+    if (this.cb) this.cb({ data: msg })
+    else this.pendingInbound.push(msg)
+  }
+
+  close() {}
+}
+
+describe('ManualSdpSession.pair split deadlines (L-NEW-11)', () => {
+  it('a slow channel-open does not eat the hello budget', async () => {
+    const { alice, invite } = await makeInvite()
+    const bob = await identityFromSeed(seed(42))
+    const kvA = memoryStore()
+    const kvB = memoryStore()
+    const dcA = new FakeDataChannel()
+    const dcB = new FakeDataChannel()
+    dcA.link(dcB)
+    dcB.link(dcA)
+    const fakePc = { close: () => {} } as unknown as RTCPeerConnection
+    // The guest's channel opens late (800 ms — the human round-trip);
+    // the hello budget is only 500 ms. With one shared deadline the
+    // guest would time out in the channel wait; with split deadlines
+    // the hello exchange gets its full 500 ms. The offerer starts
+    // only once the channel is open (as in production, where pair()
+    // runs after the answer is applied).
+    const lateChannel = new Promise<RTCDataChannel>((resolve) => {
+      setTimeout(() => resolve(dcB as unknown as RTCDataChannel), 800)
+    })
+    const offerer = new ManualSession(
+      'offerer',
+      invite,
+      fakePc,
+      Promise.resolve(dcA as unknown as RTCDataChannel),
+      {},
+    )
+    const answerer = new ManualSession('answerer', invite, fakePc, lateChannel, {})
+    const answererPair = answerer.pair(bob, 'Bob', kvB, 500)
+    const offererPair = lateChannel.then(() =>
+      offerer.pair(alice, 'Alice', kvA, 500),
+    )
+    const [recA, recB] = await Promise.all([offererPair, answererPair])
+    expect(recA.did).toBe(bob.did)
+    expect(recB.did).toBe(alice.did)
+    expect(recA.channelTag).toBe(recB.channelTag)
+  })
+
+  it('pair() channel-open wait uses its own timeout', async () => {
+    const { invite } = await makeInvite()
+    const fakePc = { close: () => {} } as unknown as RTCPeerConnection
+    const never = new Promise<RTCDataChannel>(() => {})
+    const session = new ManualSession('answerer', invite, fakePc, never, {})
+    await expect(
+      session.pair(await identityFromSeed(seed(42)), 'Bob', memoryStore(), 90000, {}, 200),
+    ).rejects.toThrow(/data channel never opened/)
   })
 })

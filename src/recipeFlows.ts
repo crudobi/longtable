@@ -229,9 +229,12 @@ export async function performDeleteFlow(id: string, ctx: FlowContext): Promise<s
   // P2P (H1/H7): leave the room BEFORE the doc is wiped, so the provider
   // is dead and the share record gone while the doc still exists to
   // detach from. A local teardown failure must never block the delete,
-  // so it is warned, not thrown.
+  // so it is warned, not thrown. N-E: a record that could not be
+  // removed (damaged share list) is warned too — the room is left,
+  // but the record may come back after a restore.
+  let shareRecordLeft = true
   try {
-    leaveShare(id)
+    shareRecordLeft = leaveShare(id)
   } catch (e) {
     console.warn('leave share failed', e)
   }
@@ -241,6 +244,11 @@ export async function performDeleteFlow(id: string, ctx: FlowContext): Promise<s
   if (problems.length > 0) {
     warnings.unshift(
       `Deleted from this device — but ${problems.join(' and ')} couldn't be taken down, because the other side didn't answer. ${problems.length === 1 ? 'It' : 'They'} may still be out there; your local copy is gone either way.`,
+    )
+  }
+  if (!shareRecordLeft) {
+    warnings.push(
+      'The share record could not be removed — the saved share list is damaged. Restore from an encrypted backup to recover it.',
     )
   }
   return warnings
@@ -313,10 +321,12 @@ export async function applyVisibilityFlow(
   // P2P (H-N2): narrowing to private or friends-only leaves the plaintext
   // room — QR guests would otherwise keep receiving live edits forever.
   // A local teardown failure must never block the tier change, so it is
-  // warned, not thrown.
+  // warned, not thrown. N-E: a record that could not be removed
+  // (damaged share list) is warned in the returned warnings.
+  let shareRecordLeft = true
   const leaveP2PIfNeeded = () => {
     try {
-      leaveShare(id)
+      shareRecordLeft = leaveShare(id)
     } catch (e) {
       console.warn('leave share failed', e)
     }
@@ -361,6 +371,11 @@ export async function applyVisibilityFlow(
     await unpublishIfNeeded()
     leaveP2PIfNeeded()
     await updateRecipe(repo, index, id, { visibility: 'friends-only' })
+  }
+  if (!shareRecordLeft) {
+    warnings.push(
+      'The share record could not be removed — the saved share list is damaged. Restore from an encrypted backup to recover it.',
+    )
   }
   return warnings
 }

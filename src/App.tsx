@@ -935,10 +935,20 @@ export default function App() {
    * — re-sharing is one tap too.
    */
   const handleStopSharing = useCallback(async (id: string) => {
+    // N-E: the room is left either way, but a share record that could
+    // not be removed (damaged share list) may come back — say so
+    // instead of reporting success.
+    let shareRecordLeft: boolean
     try {
-      leaveShare(id)
+      shareRecordLeft = leaveShare(id)
     } catch (e) {
       setError(friendlyError(e))
+      return
+    }
+    if (!shareRecordLeft) {
+      setError(
+        'The share record could not be removed — the saved share list is damaged. Restore from an encrypted backup to recover it.',
+      )
       return
     }
     setSharePayload(null)

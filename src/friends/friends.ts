@@ -380,6 +380,27 @@ export function parseFriendInvite(text: string): FriendInvitePayload {
   return obj as FriendInvitePayload
 }
 
+/**
+ * Re-check an already-parsed invite's expiry at pairing time
+ * (L-NEW-14). parseFriendInvite enforces expiry when the code is
+ * first read, but the human copy-paste round-trip (manual SDP) or a
+ * slow join can cross the deadline before pairing starts — an invite
+ * that expired in between must not pair. Same rule as
+ * parseFriendInvite: invites without an expiry stay accepted (compat).
+ */
+export function assertInviteNotExpired(invite: FriendInvitePayload): void {
+  if (invite.expiresAt === undefined) return
+  const exp = Date.parse(invite.expiresAt)
+  if (!Number.isFinite(exp)) {
+    throw new Error('That code is not a valid Longtable friend invitation.')
+  }
+  if (Date.now() > exp) {
+    throw new Error(
+      'That invite code has expired — ask your friend to show a fresh invite code.',
+    )
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Pairing handshake (ephemeral Y.Doc in the one-time pairing room)
 // ---------------------------------------------------------------------------
@@ -672,6 +693,9 @@ export async function runPairing(
   opts: RunPairingOptions = {},
 ): Promise<FriendRecord> {
   await cryptoReady()
+  // L-NEW-14: re-check expiry at pairing time — the invite may have
+  // expired between minting and pairing (slow join, human round-trip).
+  assertInviteNotExpired(invite)
   // M8: refuse a malformed pair secret before deriving anything from it.
   validatePairSecret(invite.pairSecret)
   const pairId = await pairIdFor(invite.pairSecret)
@@ -826,6 +850,11 @@ function notifyChannel(friendDid: string): void {
  * Join (or rejoin) the friend channel for `friend`: loads the persisted
  * shelf doc and connects its y-webrtc provider. Idempotent.
  */
+// In-flight friend-channel joins (M15): two concurrent joins for one
+// friend must share one provider build, not race past the
+// `channelProviders.has` check and create two providers.
+const joiningChannels = new Map<string, Promise<Y.Doc>>()
+
 export async function joinFriendChannel(
   friend: FriendRecord,
   repo: YjsStore = getRepo(),
@@ -835,7 +864,10 @@ export async function joinFriendChannel(
     observedDocs.add(doc.guid)
     doc.on('update', () => notifyChannel(friend.did))
   }
-  if (!channelProviders.has(friend.did)) {
+  if (channelProviders.has(friend.did)) return doc
+  const inFlight = joiningChannels.get(friend.did)
+  if (inFlight) return inFlight
+  const joining = (async () => {
     const { WebrtcProvider } = await loadWebrtc()
     const provider = new WebrtcProvider(channelRoomFor(friend), doc, {
       // The friend's recorded signaling first, then every configured hub:
@@ -845,8 +877,16 @@ export async function joinFriendChannel(
       peerOpts: { config: { iceServers: getIceServers() } },
     })
     channelProviders.set(friend.did, provider)
+    return doc
+  })()
+  joiningChannels.set(friend.did, joining)
+  try {
+    return await joining
+  } finally {
+    if (joiningChannels.get(friend.did) === joining) {
+      joiningChannels.delete(friend.did)
+    }
   }
-  return doc
 }
 
 /** The shelf doc for a friend (joining the channel if needed). */
