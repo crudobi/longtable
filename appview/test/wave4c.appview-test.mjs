@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { WebSocketServer } from 'ws'
+import { cborEncode } from '@atproto/common'
 import { createAppView } from '../server.mjs'
 import { RecipeIndex, ftsTerms, escapeLikePattern } from '../db.mjs'
 import {
@@ -23,6 +24,7 @@ import {
 import {
   createIngestor,
   loadFirehoseCursor,
+  loadFirehoseCursorMeta,
   saveFirehoseCursor,
 } from '../ingest.mjs'
 import {
@@ -547,6 +549,314 @@ describe('H3: persisted firehose cursor', () => {
       // The reconnect drops the rejected cursor instead of looping on it.
       expect(seenUrls[1]).not.toContain('cursor=')
       expect(loadFirehoseCursor(file)).toBeNull()
+    } finally {
+      ingestor.close()
+      index.close()
+      wss.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+})
+
+// ------------------------------------------- H3 (future-cursor) ----
+describe('H3 (future-cursor): FutureCursor classification and auto-reset', () => {
+  // Wire framing: one firehose message is two concatenated CBOR values
+  // (header map, body map) — cborDecodeMulti splits them back apart.
+  const frameBytes = (header, body) =>
+    Buffer.concat([Buffer.from(cborEncode(header)), Buffer.from(cborEncode(body))])
+  const futureCursorFrame = () =>
+    frameBytes({ op: -1, t: '#error' }, { error: 'FutureCursor', message: 'Cursor in the future.' })
+  const commitFrame = (seq, repo, path) =>
+    frameBytes({ op: 1, t: '#commit' }, { seq, repo, ops: [{ action: 'create', path, cid: null }] })
+
+  function capturingLog() {
+    const lines = []
+    const push = (m) => lines.push(String(m))
+    return { lines, log: { info: push, warn: push, error: push } }
+  }
+
+  function recipeState(device, did, name) {
+    const record = signedRecipeRecord(device, did, name, ['1 egg'])
+    return {
+      records: [
+        { collection: 'kitchen.longtable.recipe', rkey: record.longtableId, cid: `cid-${record.longtableId}`, record },
+        perDeviceBindingEntry(device, did),
+      ],
+    }
+  }
+
+  it('loadFirehoseCursorMeta round-trips the endpoint; old files without one load with endpoint null', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-wave4c-future-meta-'))
+    try {
+      const file = path.join(dir, 'firehose-cursor.json')
+      saveFirehoseCursor(file, 42, 'http://pds.test:2583')
+      expect(loadFirehoseCursorMeta(file)).toEqual({ seq: 42, endpoint: 'http://pds.test:2583' })
+      expect(loadFirehoseCursor(file)).toBe(42)
+      // Old shape (no endpoint): loads with endpoint null, seq intact.
+      fs.writeFileSync(file, JSON.stringify({ seq: 7, updatedAt: '2026-11-28T00:00:00.000Z' }))
+      expect(loadFirehoseCursorMeta(file)).toEqual({ seq: 7, endpoint: null })
+      expect(loadFirehoseCursor(file)).toBe(7)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('FutureCursor on a reseeded PDS auto-resets the cursor and recovers without manual intervention', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-wave4c-future-reseed-'))
+    const file = path.join(dir, 'firehose-cursor.json')
+    const DID = 'did:plc:reseedtest'
+    const device = makeDevice()
+    const state = recipeState(device, DID, 'Reseed Soup')
+    const wss = new WebSocketServer({ port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const port = wss.address().port
+    const pdsUrl = `http://127.0.0.1:${port}`
+    saveFirehoseCursor(file, 79, pdsUrl)
+    const seenUrls = []
+    wss.on('connection', (ws, req) => {
+      seenUrls.push(req.url)
+      if (req.url.includes('cursor=79')) {
+        ws.send(futureCursorFrame())
+        setTimeout(() => {
+          try {
+            ws.close(1008)
+          } catch {
+            /* gone */
+          }
+        }, 50)
+      } else {
+        // Cursorless reconnect after the reset: the fresh PDS replays from seq 1.
+        setTimeout(() => {
+          try {
+            ws.send(commitFrame(1, DID, 'kitchen.longtable.recipe/lt-reseed-soup'))
+          } catch {
+            /* gone */
+          }
+        }, 300)
+      }
+    })
+    const index = new RecipeIndex(':memory:')
+    const { lines, log } = capturingLog()
+    const fetchCalls = []
+    const ingestor = createIngestor({
+      index,
+      repoStateProvider: async () => state,
+      pdsUrl,
+      log,
+      firehoseCursorPath: file,
+      fetchImpl: async (url) => {
+        fetchCalls.push(String(url))
+        return { ok: true, json: async () => ({ repos: [] }) }
+      },
+    })
+    try {
+      expect(ingestor.firehoseSeq).toBe(79)
+      ingestor.startFirehose()
+      for (let i = 0; i < 100 && seenUrls.length < 2; i++) await sleep(100)
+      expect(seenUrls.length).toBeGreaterThanOrEqual(2)
+      expect(seenUrls[0]).toContain('cursor=79')
+      // The reconnect drops the rejected cursor instead of looping on it.
+      expect(seenUrls[1]).not.toContain('cursor=')
+      // The reset happened before the reconnect: old file gone, backup kept.
+      expect(fs.existsSync(file)).toBe(false)
+      const backups = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith('firehose-cursor.json.bak-') && f.endsWith('-future-cursor'))
+      expect(backups).toHaveLength(1)
+      expect(JSON.parse(fs.readFileSync(path.join(dir, backups[0]), 'utf8')).seq).toBe(79)
+      expect(fetchCalls).toHaveLength(1)
+      expect(fetchCalls[0]).toContain('/xrpc/com.atproto.sync.listRepos')
+      // The fresh PDS's commit then indexes the recipe without any manual step.
+      for (let i = 0; i < 50 && index.count() === 0; i++) await sleep(100)
+      expect(index.count()).toBe(1)
+      expect(index.search({ q: 'Reseed' })).toHaveLength(1)
+      expect(ingestor.futureCursorState).toEqual({ seq: 79, verdict: 'reseed' })
+      expect(ingestor.stats.futureCursorDropped).toBe(1)
+      expect(lines.join('\n')).toMatch(/FutureCursor.*reseed/i)
+      // After recovery the cursor resumes from the fresh PDS (seq 1).
+      expect(loadFirehoseCursor(file)).toBe(1)
+    } finally {
+      ingestor.close()
+      index.close()
+      wss.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
+  it('FutureCursor with a changed endpoint does NOT reset the cursor', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-wave4c-future-endpoint-'))
+    const file = path.join(dir, 'firehose-cursor.json')
+    const wss = new WebSocketServer({ port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const port = wss.address().port
+    const pdsUrl = `http://127.0.0.1:${port}`
+    // The cursor belongs to a DIFFERENT PDS (port 1): a config change, not a reseed.
+    saveFirehoseCursor(file, 79, 'http://127.0.0.1:1')
+    const seenUrls = []
+    wss.on('connection', (ws, req) => {
+      seenUrls.push(req.url)
+      ws.send(futureCursorFrame())
+      setTimeout(() => {
+        try {
+          ws.close(1008)
+        } catch {
+          /* gone */
+        }
+      }, 50)
+    })
+    const index = new RecipeIndex(':memory:')
+    const { lines, log } = capturingLog()
+    const fetchCalls = []
+    const ingestor = createIngestor({
+      index,
+      repoStateProvider: async () => ({ did: 'did:plc:x', records: [] }),
+      pdsUrl,
+      log,
+      firehoseCursorPath: file,
+      fetchImpl: async (url) => {
+        fetchCalls.push(String(url))
+        throw new Error('probe must not run on an endpoint mismatch')
+      },
+    })
+    try {
+      ingestor.startFirehose()
+      for (let i = 0; i < 100 && seenUrls.length < 2; i++) await sleep(100)
+      expect(seenUrls.length).toBeGreaterThanOrEqual(2)
+      expect(seenUrls[0]).toContain('cursor=79')
+      // The reconnect keeps the cursor: the loop continues (loudly), no reset.
+      expect(seenUrls[1]).toContain('cursor=79')
+      expect(loadFirehoseCursor(file)).toBe(79)
+      expect(fs.readdirSync(dir).filter((f) => f.includes('.bak-'))).toHaveLength(0)
+      expect(fetchCalls).toHaveLength(0)
+      expect(ingestor.futureCursorState).toEqual({ seq: 79, verdict: 'not-reseed' })
+      expect(ingestor.stats.futureCursorKept).toBe(1)
+      expect(lines.join('\n')).toMatch(/FutureCursor.*NOT resetting/i)
+    } finally {
+      ingestor.close()
+      index.close()
+      wss.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
+  it('FutureCursor with the repo still present does NOT reset the cursor', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-wave4c-future-present-'))
+    const file = path.join(dir, 'firehose-cursor.json')
+    const DID = 'did:plc:presenttest'
+    const device = makeDevice()
+    const state = recipeState(device, DID, 'Present Stew')
+    const wss = new WebSocketServer({ port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const port = wss.address().port
+    const pdsUrl = `http://127.0.0.1:${port}`
+    const seenUrls = []
+    wss.on('connection', (ws, req) => {
+      seenUrls.push(req.url)
+      ws.send(futureCursorFrame())
+      setTimeout(() => {
+        try {
+          ws.close(1008)
+        } catch {
+          /* gone */
+        }
+      }, 50)
+    })
+    const index = new RecipeIndex(':memory:')
+    const { lines, log } = capturingLog()
+    // Pre-index the DID (ingestor A), so the probe has a repo to find.
+    const first = createIngestor({
+      index,
+      repoStateProvider: async () => state,
+      pdsUrl,
+      log,
+      firehoseCursorPath: file,
+    })
+    await first.reconcileRepo(DID)
+    expect(index.count()).toBe(1)
+    first.close()
+    // Now the cursor file exists (seq 79, endpoint matches this PDS).
+    saveFirehoseCursor(file, 79, pdsUrl)
+    const fetchCalls = []
+    const ingestor = createIngestor({
+      index,
+      repoStateProvider: async () => state,
+      pdsUrl,
+      log,
+      firehoseCursorPath: file,
+      fetchImpl: async (url) => {
+        fetchCalls.push(String(url))
+        return {
+          ok: true,
+          json: async () => ({ repos: [{ did: DID, head: 'bafytest', rev: 'rev-test', active: true }] }),
+        }
+      },
+    })
+    try {
+      ingestor.startFirehose()
+      for (let i = 0; i < 100 && seenUrls.length < 2; i++) await sleep(100)
+      expect(seenUrls.length).toBeGreaterThanOrEqual(2)
+      expect(seenUrls[0]).toContain('cursor=79')
+      expect(seenUrls[1]).toContain('cursor=79')
+      expect(loadFirehoseCursor(file)).toBe(79)
+      expect(fs.readdirSync(dir).filter((f) => f.includes('.bak-'))).toHaveLength(0)
+      expect(fetchCalls).toHaveLength(1)
+      expect(ingestor.futureCursorState).toEqual({ seq: 79, verdict: 'not-reseed' })
+      expect(ingestor.stats.futureCursorKept).toBe(1)
+      expect(lines.join('\n')).toMatch(/FutureCursor.*NOT resetting/i)
+    } finally {
+      ingestor.close()
+      index.close()
+      wss.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
+  it('FutureCursor with a failing probe does NOT reset the cursor (inconclusive)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-wave4c-future-inconclusive-'))
+    const file = path.join(dir, 'firehose-cursor.json')
+    const wss = new WebSocketServer({ port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const port = wss.address().port
+    const pdsUrl = `http://127.0.0.1:${port}`
+    saveFirehoseCursor(file, 79, pdsUrl)
+    const seenUrls = []
+    wss.on('connection', (ws, req) => {
+      seenUrls.push(req.url)
+      ws.send(futureCursorFrame())
+      setTimeout(() => {
+        try {
+          ws.close(1008)
+        } catch {
+          /* gone */
+        }
+      }, 50)
+    })
+    const index = new RecipeIndex(':memory:')
+    const { lines, log } = capturingLog()
+    const fetchCalls = []
+    const ingestor = createIngestor({
+      index,
+      repoStateProvider: async () => ({ did: 'did:plc:x', records: [] }),
+      pdsUrl,
+      log,
+      firehoseCursorPath: file,
+      fetchImpl: async (url) => {
+        fetchCalls.push(String(url))
+        throw new Error('PDS down')
+      },
+    })
+    try {
+      ingestor.startFirehose()
+      for (let i = 0; i < 100 && seenUrls.length < 2; i++) await sleep(100)
+      expect(seenUrls.length).toBeGreaterThanOrEqual(2)
+      expect(seenUrls[0]).toContain('cursor=79')
+      expect(seenUrls[1]).toContain('cursor=79')
+      expect(loadFirehoseCursor(file)).toBe(79)
+      expect(fs.readdirSync(dir).filter((f) => f.includes('.bak-'))).toHaveLength(0)
+      expect(fetchCalls).toHaveLength(1)
+      expect(ingestor.futureCursorState).toEqual({ seq: 79, verdict: 'inconclusive' })
+      expect(ingestor.stats.futureCursorKept).toBe(1)
+      expect(lines.join('\n')).toMatch(/FutureCursor.*NOT resetting.*inconclusive/i)
     } finally {
       ingestor.close()
       index.close()

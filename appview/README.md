@@ -145,8 +145,20 @@ with `APPVIEW_FIREHOSE_CURSOR`), subscribing with `?cursor=` on
 restart instead of re-scanning from scratch. A cursor the PDS
 rejects (connection dies immediately having received nothing) is
 dropped once and the AppView reconnects without it, instead of
-reconnect-looping. The sweep only revisits DIDs already in the index;
-the cursor resumes the live feed.
+reconnect-looping. A cursor the PDS rejects as *ahead* of its
+sequencer (`FutureCursor` error frame) is classified before
+reconnecting: if the cursor's recorded endpoint differs from the
+current PDS, or an indexed DID is still present on the PDS
+(`listRepos`), or the probe fails, the cursor is kept and the loop
+continues loudly — only a confirmed PDS history restart (reseed:
+no indexed DID left on the PDS) auto-resets, backing the cursor
+file up and deleting it exactly as the manual workaround does. The
+endpoint check reads the cursor file as it stood before the close
+handler's forced save re-records the current endpoint, so a changed
+endpoint is never erased by that save. The
+firehose sequence is a database counter, not a timestamp, so clock
+skew cannot cause a FutureCursor error. The sweep only revisits
+DIDs already in the index; the cursor resumes the live feed.
 
 ### What a hostile hub / ingest source can and cannot do
 

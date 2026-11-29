@@ -159,6 +159,7 @@ export function createAppView({
     repoStateProvider: provider,
     pdsUrl,
     log,
+    fetchImpl,
     media,
     firehoseCursorPath:
       firehoseCursorPath ??

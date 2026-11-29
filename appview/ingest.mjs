@@ -46,24 +46,39 @@ export const MAX_FIREHOSE_FRAME_BYTES = 16 * 1024 * 1024
  * per save interval) while frames arrive, and once more on shutdown.
  * A corrupt/missing file means "no cursor" — the firehose is simply
  * subscribed without one, exactly as before this change.
+ *
+ * The file also records the firehose endpoint (`pdsUrl`) the cursor was
+ * saved against, so a FutureCursor error can be classified (see the
+ * future-cursor rule in createIngestor): a cursor ahead of a *different*
+ * PDS's sequencer is a config change, not a reseed. Files written before
+ * this change have no `endpoint` and load with endpoint null — the
+ * endpoint check is then skipped and the repo-presence probe decides.
  */
 export function loadFirehoseCursor(cursorPath) {
+  return loadFirehoseCursorMeta(cursorPath)?.seq ?? null
+}
+
+export function loadFirehoseCursorMeta(cursorPath) {
   if (!cursorPath) return null
   try {
     const parsed = JSON.parse(fs.readFileSync(cursorPath, 'utf8'))
     const seq = Number(parsed?.seq)
-    return Number.isFinite(seq) && seq >= 0 ? Math.trunc(seq) : null
+    if (!Number.isFinite(seq) || seq < 0) return null
+    const endpoint = typeof parsed?.endpoint === 'string' && parsed.endpoint ? parsed.endpoint : null
+    return { seq: Math.trunc(seq), endpoint }
   } catch {
     return null
   }
 }
 
-export function saveFirehoseCursor(cursorPath, seq) {
+export function saveFirehoseCursor(cursorPath, seq, endpoint) {
   if (!cursorPath) return
   const dir = path.dirname(cursorPath)
   fs.mkdirSync(dir, { recursive: true })
   const tmp = `${cursorPath}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, JSON.stringify({ seq, updatedAt: new Date().toISOString() }) + '\n')
+  const record = { seq, updatedAt: new Date().toISOString() }
+  if (endpoint) record.endpoint = endpoint
+  fs.writeFileSync(tmp, JSON.stringify(record) + '\n')
   fs.renameSync(tmp, cursorPath)
 }
 
@@ -306,6 +321,17 @@ export function createIngestor(
     // nothing almost certainly had its cursor rejected (too old) — drop
     // the cursor once and reconnect without it instead of looping.
     firehoseCursorStaleCloseMs = 10_000,
+    // H3 (future-cursor): how the repo-presence probe reaches the PDS
+    // (listRepos) when a FutureCursor error arrives, and how long it may
+    // take. Injectable so tests can stub the PDS.
+    fetchImpl = fetch,
+    futureCursorProbeTimeoutMs = 10_000,
+    // H3 (future-cursor): how long a cached FutureCursor verdict stands
+    // before the probe runs again. The verdict is per cursor seq; a
+    // reseed that happens AFTER a not-reseed verdict must still be
+    // caught, so the cache expires (default 1h) instead of lasting
+    // until the cursor changes.
+    futureCursorReprobeMs = 3_600_000,
     // S15: per-repo reconcile budget (record count and/or wall time).
     maxReconcileRecords = MAX_RECONCILE_RECORDS,
     maxReconcileMs = MAX_RECONCILE_MS,
@@ -324,6 +350,11 @@ export function createIngestor(
     budgetExceeded: 0,
     sweepSkipped: 0,
     mediaPurged: 0,
+    // H3 (future-cursor): cursors auto-reset on a confirmed reseed, and
+    // FutureCursor verdicts that kept the cursor (not a reseed, or the
+    // probe was inconclusive).
+    futureCursorDropped: 0,
+    futureCursorKept: 0,
     // NEW-M13: firehose frames coalesced (a reconcile for the DID was
     // already queued/running) and frames dropped by queue backpressure.
     coalesced: 0,
@@ -351,6 +382,14 @@ export function createIngestor(
   let lastSeq = loadFirehoseCursor(firehoseCursorPath)
   let lastCursorSaveAt = 0
   let cursorDropped = false
+  // H3 (future-cursor): whether the current connection received a
+  // FutureCursor #error frame, and the cached classification verdict
+  // for a cursor seq (so the probe runs at most once per episode /
+  // cooldown instead of on every 2s reconnect).
+  let futureCursorSeen = false
+  let futureCursorVerdictSeq = null
+  let futureCursorVerdict = null
+  let futureCursorVerdictAt = 0
 
   /** Flush the cursor to disk, throttled unless `force`. Never throws. */
   function maybeSaveCursor(force = false) {
@@ -358,7 +397,7 @@ export function createIngestor(
     const now = Date.now()
     if (!force && now - lastCursorSaveAt < firehoseCursorSaveIntervalMs) return
     try {
-      saveFirehoseCursor(firehoseCursorPath, lastSeq)
+      saveFirehoseCursor(firehoseCursorPath, lastSeq, pdsUrl)
       lastCursorSaveAt = now
     } catch (err) {
       log.warn?.(`[appview] firehose cursor save failed: ${err?.message ?? err}`)
@@ -758,8 +797,114 @@ export function createIngestor(
       return false
     }
     if (!Array.isArray(frames) || frames.length < 2) return false
-    return handleFrame(frames[0], frames[1])
+    const [header, body] = frames
+    // H3 (future-cursor): the PDS answers a cursor ahead of its
+    // sequencer with an #error frame `FutureCursor` and then closes.
+    // The frame IS a message, so the stale-drop's `!receivedAny` never
+    // fires for it — record it here so the close handler can classify
+    // it (reseed vs wrong-PDS vs corrupt cursor) instead of
+    // reconnect-looping on the same future cursor forever.
+    if (header?.t === '#error' && body?.error === 'FutureCursor') {
+      futureCursorSeen = true
+      log.warn?.(
+        `[appview] firehose FutureCursor error (cursor seq ${lastSeq ?? 'none'}): ${body?.message ?? 'Cursor in the future.'}`,
+      )
+      // The PDS closes after an error frame; terminate defensively so
+      // a non-closing server cannot leave us idle on a dead stream.
+      try {
+        ws?.terminate()
+      } catch {
+        /* already gone */
+      }
+      return false
+    }
+    return handleFrame(header, body)
   }
+
+/**
+ * H3 (future-cursor) — the distinguishing rule. A FutureCursor error
+ * means the saved cursor seq is ahead of this PDS's sequencer
+ * (@atproto/pds subscribeRepos: `cursor > sequencer.curr()` throws
+ * FutureCursor). The seq is a database counter, not a timestamp, so
+ * clock skew CANNOT cause it. The two remaining shapes are told apart
+ * by two checks, in order:
+ *
+ * 1. Endpoint check — the cursor file records the firehose endpoint
+ *    it was saved against. A different endpoint means the AppView is
+ *    talking to a different PDS than the cursor came from (config
+ *    change / wrong PDS): NOT a reseed, do not reset.
+ * 2. Repo-presence probe — `listRepos` on the PDS: if none of the
+ *    DIDs in the AppView's index are still present (or the PDS reports
+ *    zero repos), the PDS lost its repos: a reseed (or a restore from
+ *    an older backup — same shape, same correct response: replay from
+ *    scratch). If any indexed DID is still present, the PDS is intact
+ *    and the cursor is wrong: do NOT reset. If the probe itself fails,
+ *    the verdict is inconclusive: do NOT reset (fail closed).
+ *
+ * Limitation, stated not silent: a reseed that reuses the same DIDs
+ * would look "present" to the probe. The testnet seed mints fresh DIDs
+ * on every reseed, so this does not occur in practice; if it ever did,
+ * the loud log plus the manual reset remain the fallback.
+ */
+function normalizeEndpoint(url) {
+  return (url ?? '').replace(/\/$/, '')
+}
+
+function backupFirehoseCursor(cursorPath) {
+  const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)
+  const backupPath = `${cursorPath}.bak-${stamp}-future-cursor`
+  try {
+    fs.copyFileSync(cursorPath, backupPath)
+    return backupPath
+  } catch (err) {
+    log.warn?.(`[appview] firehose FutureCursor: cursor backup to ${backupPath} failed: ${err?.message ?? err}`)
+    return null
+  }
+}
+
+// `storedMeta` is the cursor file as it stood before the close handler's
+// forced save (passed by the caller): the save re-records the CURRENT
+// endpoint, which would erase an endpoint change before this check ran.
+// When null, the file is read here (old files / no file: endpoint null).
+async function classifyFutureCursor(storedMeta = null) {
+  const meta = storedMeta ?? loadFirehoseCursorMeta(firehoseCursorPath)
+  const endpoint = meta?.endpoint ?? null
+  if (endpoint && normalizeEndpoint(endpoint) !== normalizeEndpoint(pdsUrl)) {
+    return {
+      verdict: 'not-reseed',
+      reason: `endpoint changed (${endpoint} -> ${pdsUrl}) — cursor belongs to a different PDS`,
+    }
+  }
+  let data
+  try {
+    const res = await fetchImpl(`${normalizeEndpoint(pdsUrl)}/xrpc/com.atproto.sync.listRepos?limit=1000`, {
+      signal: AbortSignal.timeout(futureCursorProbeTimeoutMs),
+    })
+    if (!res.ok) {
+      return { verdict: 'inconclusive', reason: `listRepos HTTP ${res.status}` }
+    }
+    data = await res.json()
+  } catch (err) {
+    return { verdict: 'inconclusive', reason: `listRepos probe failed: ${err?.message ?? err}` }
+  }
+  if (!data || !Array.isArray(data.repos)) {
+    return { verdict: 'inconclusive', reason: 'listRepos response has no repos array' }
+  }
+  const dids = index.listDids()
+  if (dids.length === 0) {
+    return data.repos.length === 0
+      ? { verdict: 'reseed', reason: 'PDS reports zero repos (fresh PDS) and the index is empty' }
+      : { verdict: 'not-reseed', reason: 'index is empty but the PDS has repos — cannot confirm a reseed' }
+  }
+  const present = dids.some((did) => data.repos.some((repo) => repo?.did === did))
+  if (present) {
+    return { verdict: 'not-reseed', reason: 'an indexed DID is still present on the PDS — the PDS is intact, the cursor is wrong' }
+  }
+  if (data.cursor) {
+    return { verdict: 'inconclusive', reason: 'listRepos paginated and no indexed DID is on the first page' }
+  }
+  return { verdict: 'reseed', reason: `no indexed DID present in listRepos (${dids.length} indexed, ${data.repos.length} on the PDS)` }
+}
 
   function firehoseUrl() {
     const base = (pdsUrl ?? '').replace(/\/$/, '')
@@ -772,6 +917,7 @@ export function createIngestor(
     if (ws || closed) return
     const url = firehoseUrl()
     const cursorUsed = lastSeq != null
+    futureCursorSeen = false
     log.info?.(`[appview] subscribing to firehose ${url}`)
     ws = new WebSocket(url, { maxPayload: MAX_FIREHOSE_FRAME_BYTES })
     let openAt = null
@@ -790,8 +936,13 @@ export function createIngestor(
     ws.on('error', (err) => {
       log.warn?.(`[appview] firehose error: ${err?.message ?? err}`)
     })
-    ws.on('close', () => {
+    ws.on('close', async () => {
       ws = null
+      // H3 (future-cursor): capture the stored endpoint BEFORE the forced
+      // save below re-records the CURRENT endpoint — the classification
+      // must see the endpoint the cursor was saved against, or an endpoint
+      // change would be erased and the probe would run on a non-reseed.
+      const storedCursorMeta = firehoseCursorPath ? loadFirehoseCursorMeta(firehoseCursorPath) : null
       maybeSaveCursor(true)
       if (!closed) {
         // H3: a cursor'd connection that dies within the stale window
@@ -807,12 +958,71 @@ export function createIngestor(
         ) {
           cursorDropped = true
           lastSeq = null
+          // A dropped cursor means the next save is the first save: clear
+          // the throttle timestamp so the fresh stream's first commit is
+          // persisted immediately instead of being skipped (the forced save
+          // above would otherwise suppress it for firehoseCursorSaveIntervalMs).
+          lastCursorSaveAt = 0
           try {
             fs.unlinkSync(firehoseCursorPath)
           } catch {
             /* already gone / never persisted */
           }
           log.warn?.('[appview] firehose cursor rejected (stale) — reconnecting without a cursor')
+        }
+        // H3 (future-cursor): the PDS rejected the cursor as ahead of
+        // its sequencer. Classify it before reconnecting: a confirmed
+        // reseed auto-resets (backup + delete + resubscribe without a
+        // cursor, exactly the manual workaround); anything else keeps
+        // the cursor and keeps looping, loudly. The verdict is cached
+        // per cursor seq with a cooldown, so the probe runs at most
+        // once per episode — but a reseed that happens after a
+        // not-reseed verdict is still caught when the cache expires.
+        if (cursorUsed && futureCursorSeen && !cursorDropped && firehoseCursorPath && lastSeq != null) {
+          const verdictExpired =
+            futureCursorVerdictSeq !== lastSeq || Date.now() - futureCursorVerdictAt > futureCursorReprobeMs
+          if (verdictExpired) {
+            const verdict = await classifyFutureCursor(storedCursorMeta)
+            futureCursorVerdictSeq = lastSeq
+            futureCursorVerdict = verdict.verdict
+            futureCursorVerdictAt = Date.now()
+            if (verdict.verdict === 'reseed') {
+              const backupPath = backupFirehoseCursor(firehoseCursorPath)
+              if (backupPath) {
+                try {
+                  fs.unlinkSync(firehoseCursorPath)
+                  cursorDropped = true
+                  const oldSeq = lastSeq
+                  lastSeq = null
+                  // Same as the stale drop above: the next save is the
+                  // first save, so clear the throttle timestamp.
+                  lastCursorSaveAt = 0
+                  stats.futureCursorDropped++
+                  log.warn?.(
+                    `[appview] firehose FutureCursor: PDS history restarted (reseed) — cursor seq ${oldSeq} backed up to ${backupPath}, resubscribing without a cursor (${verdict.reason})`,
+                  )
+                } catch {
+                  // Backup written but delete failed: keep the file and
+                  // the cursor (fail closed) — the operator can delete
+                  // it; the backup already exists.
+                  stats.futureCursorKept++
+                  log.warn?.(
+                    `[appview] firehose FutureCursor: reseed confirmed but cursor delete failed after backup ${backupPath} — keeping cursor seq ${lastSeq} (manual reset required)`,
+                  )
+                }
+              } else {
+                stats.futureCursorKept++
+                log.warn?.(
+                  `[appview] firehose FutureCursor: reseed confirmed but cursor backup failed — keeping cursor seq ${lastSeq} (manual reset required)`,
+                )
+              }
+            } else {
+              stats.futureCursorKept++
+              log.warn?.(
+                `[appview] firehose FutureCursor: NOT resetting cursor seq ${lastSeq} (${verdict.verdict}: ${verdict.reason}) — manual intervention required if this persists`,
+              )
+            }
+          }
         }
         reconnectTimer = setTimeout(() => startFirehose(), 2000)
         reconnectTimer.unref?.()
@@ -939,6 +1149,12 @@ export function createIngestor(
     /** H3: last seen firehose commit seq (null when no cursor yet). */
     get firehoseSeq() {
       return lastSeq
+    },
+    /** H3 (future-cursor): the cached classification verdict for the
+     * current cursor seq, if one was made ({seq, verdict} — verdict
+     * 'reseed' | 'not-reseed' | 'inconclusive', or nulls when none). */
+    get futureCursorState() {
+      return { seq: futureCursorVerdictSeq, verdict: futureCursorVerdict }
     },
     get firehoseCursorPath() {
       return firehoseCursorPath
