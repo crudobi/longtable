@@ -43,10 +43,10 @@
 # No baseline for the ops pass: the ops dir has no known-good state.
 # Lines 1,4,5,6 of privacy-secrets (hostname + internal paths) are
 # NOT credentials; the repo/history gates remain the publication
-# boundary for them. Follow-up (coordinator): the current testnet
-# seed password is NOT in privacy-secrets (its testnet line predates
-# the reseed), so no gate covers it — the operator should update
-# privacy-secrets.
+# boundary for them. Testnet line updated 2026-11-28 (Wave 6 resume re-seed):
+# privacy-secrets now holds the post-reseed seed password and
+# OPS_CRED_LENS is 19/24/48/48, so the gate covers the current
+# testnet password.
 # A missing baseline is NEVER silently re-established: deleting the
 # baseline plus introducing a leak would otherwise make the leak
 # "known" on the next run (S14).
@@ -235,12 +235,12 @@ OPS_DIR=$(cd "$STATE/.." && pwd)
 OPS_SECRETS="$TMP/ops-secrets"
 sed -n '2p;3p;7p;8p' "$STATE/privacy-secrets" > "$OPS_SECRETS"
 # Length guard: privacy-secrets lines 2,3,7,8 are the credentials
-# (burned TURN credential, old testnet password, dev TURN password,
-# keystore password) and must be 19/17/48/48 chars. A reordered
+# (burned TURN credential, testnet password, dev TURN password,
+# keystore password) and must be 19/24/48/48 chars. A reordered
 # secrets file, or a rotated credential, fails closed here — update
 # OPS_CRED_LENS in this script when a credential rotates, never
 # silently scan the wrong lines.
-OPS_CRED_LENS="19 17 48 48"
+OPS_CRED_LENS="19 24 48 48"
 _ops_i=1
 for _len in $OPS_CRED_LENS; do
   _actual=$(awk -v n="$_ops_i" 'NR==n {print length($0); exit}' "$OPS_SECRETS")

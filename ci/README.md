@@ -498,9 +498,9 @@ The ops pass is therefore credential-literals only, plus a mode
 audit of the secret holders:
 
 - **Credential literals:** lines 2, 3, 7, 8 of `privacy-secrets`
-  (burned TURN credential, old testnet password, dev TURN password,
+  (burned TURN credential, testnet password, dev TURN password,
   keystore password), derived at runtime and length-checked
-  (19/17/48/48) so a reordered secrets file, or a rotated
+  (19/24/48/48) so a reordered secrets file, or a rotated
   credential, fails closed (exit 2) instead of silently scanning
   the wrong lines. Update `OPS_CRED_LENS` in `ci/history-scan.sh`
   when a credential rotates. Lines 1, 4, 5, 6 (hostname + internal
@@ -528,11 +528,10 @@ audit of the secret holders:
   are out of reach and silently skipped by `find`, exactly as the
   scanner's non-repo mode has always behaved.
 
-Follow-up (coordinator, open): the current testnet seed password
-is NOT in `privacy-secrets` — its testnet line predates the reseed
-— so no gate covers it. The operator should update
-`privacy-secrets` (and `OPS_CRED_LENS` if the new line's length
-differs); do not edit the secrets file from a worker run.
+Done 2026-11-28 (Wave 6 resume re-seed): the operator updated
+`privacy-secrets` line 3 with the post-reseed seed password (24
+chars) and `OPS_CRED_LENS` to 19/24/48/48; the gate now covers the
+current testnet password.
 
 ## Install / update / disable
 
