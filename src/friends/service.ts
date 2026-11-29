@@ -139,14 +139,35 @@ export async function shareRecipeWithFriends(
   if (removed.length > 0) {
     // Rotate-before-republish, atomically (M7): the new key is only
     // committed once every remaining friend holds the new payload.
-    await rotateAndRepublishRecipe(
-      recipeId,
-      friendDids,
-      fresh,
-      identity,
-      kv,
-      repo,
-    )
+    // N-M2: a failed rotate must not silently leave the removed
+    // friend authorized — the vault still lists them and the startup
+    // sweep would republish the old-key payload to them. Persist a
+    // pending de-authorization per removed friend (resumed by the
+    // sweep) and say so in the error, so the modal no longer promises
+    // a re-key that did not happen.
+    try {
+      await rotateAndRepublishRecipe(
+        recipeId,
+        friendDids,
+        fresh,
+        identity,
+        kv,
+        repo,
+      )
+      for (const did of removed) dropPendingDeauthorization(kv, did, recipeId)
+    } catch (e) {
+      for (const did of removed) {
+        const friend = getFriend(did, kv)
+        if (friend) upsertPendingDeauthorization(kv, friend, recipeId)
+      }
+      const reason = e instanceof Error ? e.message : String(e)
+      throw new Error(
+        `${reason} The friend${removed.length === 1 ? '' : 's'} you removed still ${
+          removed.length === 1 ? 'has' : 'have'
+        } access for now — the removal is saved and will be retried on the next launch.`,
+        { cause: e },
+      )
+    }
   } else {
     const failures: string[] = []
     for (const did of friendDids) {
@@ -251,6 +272,16 @@ export async function republishIfShared(
 ): Promise<void> {
   const keyRec = getRecipeKey(recipeId, kv)
   if (!keyRec || keyRec.friends.length === 0) return
+  // N-M2: never republish to a friend whose de-authorization is still
+  // pending — the vault still lists them (the rotate failed), but the
+  // user already removed them; a local edit must not hand them the
+  // new version under the old key. The sweep's resume retries the
+  // rotate; until it lands, the friend is skipped here.
+  const deauthPending = pendingDeauthorizations(kv)
+  const targets = keyRec.friends.filter(
+    (did) => !deauthPending.has(`${did}:${recipeId}`),
+  )
+  if (targets.length === 0) return
   const index = await getOrCreateIndex(repo)
   const snap = await index.doc()
   const entry = snap?.recipes[recipeId]
@@ -259,7 +290,7 @@ export async function republishIfShared(
   if (!recipe) return
   const myName = getDisplayName(kv)
   const failures: string[] = []
-  for (const did of keyRec.friends) {
+  for (const did of targets) {
     try {
       const friend = getFriend(did, kv)
       if (!friend) {
@@ -328,6 +359,18 @@ export async function unshareRecipeEverywhere(
  * itself is removed, so a later launch can finish the job.
  */
 export interface PendingRevocation {
+  /**
+   * What the pending record is for. Absent (or 'unfriend') = the
+   * pre-existing unfriend flow: the friend is being removed entirely
+   * and every recipe key they held rotates. 'deauthorize' (N-M2) =
+   * a per-recipe de-authorization: the friend STAYS a friend and
+   * keeps their other shares — only this recipe's key rotates and
+   * their copy of it is stripped. A failed rotate in
+   * shareRecipeWithFriends persists one of these per removed friend
+   * instead of leaving the vault listing them (the startup sweep
+   * would otherwise republish the old-key payload to them).
+   */
+  kind?: 'unfriend' | 'deauthorize'
   friendDid: string
   friend: FriendRecord
   recipeIds: string[]
@@ -363,7 +406,10 @@ export function loadPendingRevocations(
       p !== null &&
       typeof (p as PendingRevocation).friendDid === 'string' &&
       typeof (p as PendingRevocation).friend === 'object' &&
-      Array.isArray((p as PendingRevocation).recipeIds),
+      Array.isArray((p as PendingRevocation).recipeIds) &&
+      ((p as PendingRevocation).kind === undefined ||
+        (p as PendingRevocation).kind === 'unfriend' ||
+        (p as PendingRevocation).kind === 'deauthorize'),
   )
 }
 
@@ -375,22 +421,115 @@ export function savePendingRevocations(
   kv.setItem(PENDING_REVOCATIONS_KEY, JSON.stringify(pendings))
 }
 
+function pendingKind(p: PendingRevocation): 'unfriend' | 'deauthorize' {
+  return p.kind ?? 'unfriend'
+}
+
 function upsertPendingRevocation(
   kv: KeyValueStore,
   pending: PendingRevocation,
 ): void {
   const all = loadPendingRevocations(kv).filter(
-    (p) => p.friendDid !== pending.friendDid,
+    (p) =>
+      !(
+        p.friendDid === pending.friendDid &&
+        pendingKind(p) === pendingKind(pending)
+      ),
   )
   all.push(pending)
   savePendingRevocations(kv, all)
 }
 
-function dropPendingRevocation(kv: KeyValueStore, friendDid: string): void {
+function dropPendingRevocation(
+  kv: KeyValueStore,
+  friendDid: string,
+  kind: 'unfriend' | 'deauthorize' = 'unfriend',
+): void {
   savePendingRevocations(
     kv,
-    loadPendingRevocations(kv).filter((p) => p.friendDid !== friendDid),
+    loadPendingRevocations(kv).filter(
+      (p) => !(p.friendDid === friendDid && pendingKind(p) === kind),
+    ),
   )
+}
+
+/**
+ * Persist a pending de-authorization (N-M2): the rotate that should
+ * have cut `friend` off `recipeId` failed, so the vault still lists
+ * them. Merges into the friend's existing de-authorize pending (an
+ * unfriend pending for the same friend is a different record and is
+ * left alone — the unfriend resume subsumes these recipes anyway).
+ */
+function upsertPendingDeauthorization(
+  kv: KeyValueStore,
+  friend: FriendRecord,
+  recipeId: string,
+): void {
+  const existing = loadPendingRevocations(kv).find(
+    (p) => p.friendDid === friend.did && pendingKind(p) === 'deauthorize',
+  )
+  const pending: PendingRevocation = {
+    kind: 'deauthorize',
+    friendDid: friend.did,
+    friend,
+    recipeIds: [...new Set([...(existing?.recipeIds ?? []), recipeId])],
+    completedRecipeIds: [...(existing?.completedRecipeIds ?? [])],
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    lastAttemptAt: new Date().toISOString(),
+    failures: { ...(existing?.failures ?? {}) },
+  }
+  upsertPendingRevocation(kv, pending)
+}
+
+/**
+ * Clear a finished de-authorization: drop `recipeId` from the friend's
+ * de-authorize pending (and the pending itself when it empties). Used
+ * when a later shareRecipeWithFriends succeeds — the rotate the
+ * pending was waiting for already happened, so the sweep must not
+ * rotate the key a second time.
+ */
+function dropPendingDeauthorization(
+  kv: KeyValueStore,
+  friendDid: string,
+  recipeId: string,
+): void {
+  const all = loadPendingRevocations(kv)
+  const pending = all.find(
+    (p) => p.friendDid === friendDid && pendingKind(p) === 'deauthorize',
+  )
+  if (!pending) return
+  pending.recipeIds = pending.recipeIds.filter((r) => r !== recipeId)
+  pending.completedRecipeIds = pending.completedRecipeIds.filter(
+    (r) => r !== recipeId,
+  )
+  delete pending.failures[recipeId]
+  if (pending.recipeIds.length === 0) {
+    dropPendingRevocation(kv, friendDid, 'deauthorize')
+  } else {
+    upsertPendingRevocation(kv, pending)
+  }
+}
+
+/**
+ * (friendDid, recipeId) pairs whose de-authorization is still pending
+ * (N-M2): the sweep and the republish path must treat those friends
+ * as NOT authorized for those recipes until the pending resolves —
+ * otherwise the sweep republishes the old-key payload to a friend the
+ * user just removed, which is exactly the bug this record closes.
+ */
+function pendingDeauthorizations(
+  kv: KeyValueStore,
+): Set<string> {
+  const out = new Set<string>()
+  for (const p of loadPendingRevocations(kv)) {
+    if (pendingKind(p) !== 'deauthorize') continue
+    for (const recipeId of p.recipeIds) {
+      if (!p.completedRecipeIds.includes(recipeId)) {
+        out.add(`${p.friendDid}:${recipeId}`)
+      }
+    }
+  }
+  return out
 }
 
 /**
@@ -505,10 +644,18 @@ export async function unfriendAndRekey(
 
 /**
  * Finish any pending revocations left by an interrupted unfriend
- * (M-N4): called on startup, before the friends-only sweep. Returns
+ * (M-N4) — and any pending de-authorizations left by a failed rotate
+ * (N-M2): called on startup, before the friends-only sweep. Returns
  * how many revocations finished and how many recipes are still open.
  * Never throws — an unfinished revocation stays pending for the next
  * launch, it never aborts startup.
+ *
+ * The two kinds resume differently: an unfriend pending disconnects
+ * the channel first and drops the friend record when done (the friend
+ * is gone); a de-authorize pending does NEITHER — the friend stays a
+ * friend, keeps their other shares, and their channel stays live.
+ * Both kinds run the same per-recipe revocation (strip the copy,
+ * rotate the key, republish to the remaining friends).
  */
 export async function resumePendingRevocations(
   identity: Identity,
@@ -518,8 +665,9 @@ export async function resumePendingRevocations(
   let finished = 0
   const pendings = loadPendingRevocations(kv)
   for (const pending of pendings) {
+    const deauthorize = pendingKind(pending) === 'deauthorize'
     try {
-      disconnectFriendChannel(pending.friendDid)
+      if (!deauthorize) disconnectFriendChannel(pending.friendDid)
       const index = await getOrCreateIndex(repo)
       const snap = await index.doc()
       for (const recipeId of [...pending.recipeIds]) {
@@ -542,10 +690,12 @@ export async function resumePendingRevocations(
         pending.lastAttemptAt = new Date().toISOString()
         upsertPendingRevocation(kv, pending)
       }
-      removeFriend(pending.friendDid, kv)
-      disconnectFriendChannel(pending.friendDid)
+      if (!deauthorize) {
+        removeFriend(pending.friendDid, kv)
+        disconnectFriendChannel(pending.friendDid)
+      }
       if (Object.keys(pending.failures).length === 0) {
-        dropPendingRevocation(kv, pending.friendDid)
+        dropPendingRevocation(kv, pending.friendDid, pendingKind(pending))
         finished++
       }
     } catch {
@@ -584,6 +734,11 @@ export async function sweepFriendsOnlyShares(
 }> {
   const resume = await resumePendingRevocations(identity, kv, repo)
   const vault = loadVault(kv)
+  // N-M2: a de-authorization the resume could NOT finish (its rotate
+  // failed again) still binds the sweep — the removed friend is
+  // treated as unauthorized for that recipe, so their stale shelf
+  // copy is stripped instead of republished under the old key.
+  const deauthPending = pendingDeauthorizations(kv)
   const index = await getOrCreateIndex(repo)
   const snap = await index.doc()
   const myName = getDisplayName(kv)
@@ -596,7 +751,11 @@ export async function sweepFriendsOnlyShares(
     for (const friend of listFriends(kv)) {
       try {
         const doc = await getOrCreateDoc(repo, shelfGuidFor(friend))
-        if (recipe && keyRec.friends.includes(friend.did)) {
+        if (
+          recipe &&
+          keyRec.friends.includes(friend.did) &&
+          !deauthPending.has(`${friend.did}:${recipeId}`)
+        ) {
           if (
             !shelfShareIsCurrent(doc, identity.did, recipeId, keyRec.keyId, friend.did)
           ) {
@@ -659,6 +818,11 @@ function isReceivedMapping(o: unknown): o is ReceivedMapping {
  * migration digests (hubs.ts `legacyMatchHash`) — deterministic, no
  * dependency, and it only ever distinguishes "same content" from
  * "changed content", so a non-cryptographic hash is the right tool.
+ * NEW-M1: the hash covers the descriptive fields too, so a same-
+ * timestamp owner edit that only touches the description still lands
+ * instead of being mistaken for identical content. (JSON drops
+ * undefined-valued keys, so a recipe without those fields hashes
+ * exactly as before — no mass re-apply for legacy entries.)
  */
 export function receivedContentHash(input: {
   title: string
@@ -667,6 +831,11 @@ export function receivedContentHash(input: {
   photos: string[]
   prepMinutes?: number
   cookMinutes?: number
+  description?: string
+  recipeYield?: string
+  tags?: string[]
+  author?: string
+  sourceUrl?: string
 }): string {
   let hash = BigInt('0xcbf29ce484222325')
   const bytes = new TextEncoder().encode(JSON.stringify(input))
@@ -926,6 +1095,12 @@ async function upsertReceived(
 ): Promise<void> {
   const key = receivedKey(share.ownerDid, share.recipeId)
   const existing = mapping[key]
+  // NEW-M1: the payload carries the owner's WHOLE recipe, including
+  // the descriptive fields the old upsert dropped (description,
+  // recipeYield, tags, author, sourceUrl) — they sync friend→friend
+  // now instead of staying local-only. The fields ride the same
+  // whole-recipe LWW as the rest: an explicitly-absent field clears
+  // the local one, so the copy matches the owner's recipe.
   const input = {
     title: share.recipe.title,
     ingredients: share.recipe.ingredients,
@@ -933,6 +1108,11 @@ async function upsertReceived(
     photos: share.recipe.photos,
     prepMinutes: share.recipe.prepMinutes,
     cookMinutes: share.recipe.cookMinutes,
+    description: share.recipe.description,
+    recipeYield: share.recipe.recipeYield,
+    tags: share.recipe.tags,
+    author: share.recipe.author,
+    sourceUrl: share.recipe.sourceUrl,
   }
   if (!existing) {
     const summary = await createRecipe(repo, index, input, {
@@ -965,8 +1145,28 @@ async function upsertReceived(
   // falls back to the content hash: identical content is already
   // current, changed content applies. An unparseable timestamp on
   // either side degrades to the content hash alone.
+  //
+  // NEW-M1: the mapping's updatedAt is the last-IMPORT time, not the
+  // local doc's — a local edit never touches it. So the mapping check
+  // below cannot see that I edited locally after the last import: an
+  // owner edit newer than the mapping but older than my local edit
+  // would overwrite my title/ingredients/steps/photos/minutes. The
+  // local doc's own updatedAt is the tiebreaker: when it is strictly
+  // newer than the incoming payload, the import is skipped entirely
+  // (the mapping is left alone, so a LATER owner edit still lands).
+  // Equal timestamps fall through to the mapping/hash logic below.
   const hash = receivedContentHash(input)
   const shareTs = Date.parse(share.updatedAt)
+  const localEntry = (await index.doc())?.recipes[existing.localId]
+  const localRecipe = localEntry ? await getRecipe(repo, localEntry.url) : null
+  const localTs = localRecipe ? Date.parse(localRecipe.updatedAt) : NaN
+  if (
+    Number.isFinite(shareTs) &&
+    Number.isFinite(localTs) &&
+    localTs > shareTs
+  ) {
+    return // my local copy is newer — keep it; a later owner edit lands
+  }
   const existingTs = Date.parse(existing.updatedAt)
   if (Number.isFinite(shareTs) && Number.isFinite(existingTs)) {
     if (shareTs < existingTs) return // older — never overwrite newer

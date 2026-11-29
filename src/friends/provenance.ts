@@ -10,6 +10,15 @@
  * mapping for copies imported before this record existed, so a
  * received copy can never lose its provenance by predating it.
  *
+ * The same record covers P2P (QR) guests (H5): a v2 share payload
+ * names the recipe's owner DID (SharePayload.ownerDid), and joinShare
+ * records it here — so a guest's copy is gated exactly like a
+ * friend's. A v1 payload names nobody, so a copy joined from one
+ * stays ungated until the host re-shares (minting v2) and the guest
+ * re-joins. That gap is by version, not by oversight: a v1 payload
+ * carries no owner to record, and refusing it outright would strand
+ * every share minted before v2 existed.
+ *
  * The gate lives at every wide-exposure exit, not in the UI alone:
  * publishRecipe (public), applyVisibilityFlow (public tier), and
  * shareRecipe (QR plaintext) all refuse a received recipe. There is

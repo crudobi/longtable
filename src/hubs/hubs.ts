@@ -231,6 +231,17 @@ function isHubConfig(o: unknown): o is HubConfig {
  * individually: one bad hub entry no longer wipes every hub (the old
  * `.every(isHubConfig)` check discarded the whole registry for a
  * single bad entry).
+ *
+ * rel NEW-L23 (accepted residual — see docs/accepted-risks.md): the
+ * corrupt and zero-valid branches below return the seeded default
+ * WITHOUT running migrateLegacyDefaultHub, so a device whose registry
+ * is damaged never migrates its legacy default hub — it must re-enter
+ * its hubs. Migration against the quarantined bytes is not possible:
+ * unparseable JSON has no entries to migrate, and entries that fail
+ * validation fail it for reasons the migration (id/name/credential
+ * rename) cannot repair. The quarantined bytes are inert (never read
+ * as config, never sent anywhere); discarding them heals to the
+ * seeded default.
  */
 function loadRegistry(kv: KeyValueStore): HubRegistry {
   const read = readStoredJson(kv, HUBS_KEY)

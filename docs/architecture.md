@@ -73,7 +73,20 @@ list fields (ingredients, steps, photos) replace wholesale via
 `replaceArray` in `src/store/recipes.ts`, so concurrent edits to the
 same list can drop one side. Per-element list merging is explicitly
 declined as a feature: the claim correction in the README is the fix
-for that finding, not a merge implementation.
+for that finding, not a merge implementation. The full merge
+semantics — both channels, the tie rules, and the merged-edits
+notice — are in [merge-semantics.md](merge-semantics.md).
+
+Provenance (H5): a v2 share payload names the recipe's owner DID
+(`ownerDid`), and `joinShare` records it as received provenance, so
+the H4 gate refuses to publish or QR-share a guest's copy onward. A
+v1 payload (minted before the field existed) carries no owner and
+stays ungated until the host re-shares (minting v2) and the guest
+re-joins. Pre-fix builds reject v2 payloads outright (their parser
+requires `v: 1` and refuses the unknown `ownerDid` key), so a guest
+on an older build must update to join a new share — the same
+incompatibility the strict unknown-key check already imposed on any
+new payload field.
 
 ## friends — `src/friends/`
 

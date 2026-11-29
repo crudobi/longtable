@@ -24,6 +24,7 @@ import {
 import {
   applyVisibilityFlow,
   performDeleteFlow,
+  FRIENDS_SHARES_LIVE_NOTICE,
   PublicCopyLiveError,
   TOMBSTONE_NOTICE,
   VisibilitySessionError,
@@ -51,7 +52,7 @@ import {
   republishIfShared,
   sweepFriendsOnlyShares,
 } from './friends/service'
-import { loadVault } from './friends/shelf'
+import { getRecipeKey, loadVault } from './friends/shelf'
 import { recordReceivedProvenance, loadProvenance } from './friends/provenance'
 import type { ImportProvenance } from './importers/contract'
 import { listHubs } from './hubs/hubs'
@@ -108,10 +109,45 @@ type View =
 
 const emptyInput: RecipeInput = { title: '', ingredients: [], steps: [], photos: [] }
 
+/**
+ * NEW-M7 — shown when a remote share update changes the recipe open
+ * in the detail view: the reader sees the merged result, not the
+ * version they opened. See docs/merge-semantics.md.
+ */
+const MERGED_CONCURRENT_EDITS_NOTICE =
+  'A shared edit changed this recipe while it was open — this view now shows the merged result.'
+
+/**
+ * NEW-M7 — content-only comparison for the merge notice: updatedAt
+ * moves on every updateRecipe (even a no-op patch), so it must not
+ * count as a change; the fields below are the recipe the user reads.
+ */
+function recipeContentChanged(a: Recipe, b: Recipe): boolean {
+  const pick = (r: Recipe) =>
+    JSON.stringify({
+      title: r.title,
+      ingredients: r.ingredients,
+      steps: r.steps,
+      photos: r.photos,
+      prepMinutes: r.prepMinutes,
+      cookMinutes: r.cookMinutes,
+      description: r.description,
+      recipeYield: r.recipeYield,
+      tags: r.tags,
+      author: r.author,
+      sourceUrl: r.sourceUrl,
+      visibility: r.visibility,
+    })
+  return pick(a) !== pick(b)
+}
+
 export default function App() {
   const [view, setView] = useState<View>({ name: 'list' })
   const [summaries, setSummaries] = useState<RecipeSummary[]>([])
   const [current, setCurrent] = useState<Recipe | null>(null)
+  // NEW-M7: ref mirror of `current` for the merge-notice compare in
+  // openDetail — the open detail's recipe before a remote refresh.
+  const currentRef = useRef<Recipe | null>(null)
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // Rel L6: non-blocking startup banner. Background jobs that fail at
@@ -161,7 +197,7 @@ export default function App() {
     if (isPersistenceDegraded()) setPersistenceDegraded(true)
   }, [])
 
-  const openDetail = useCallback(async (id: string) => {
+  const openDetail = useCallback(async (id: string, opts?: { remoteRefresh?: boolean }) => {
     try {
       const repo = getRepo()
       const index = await getOrCreateIndex(repo)
@@ -170,6 +206,19 @@ export default function App() {
       if (!entry) return
       const recipe = await getRecipe(repo, entry.url)
       if (!recipe) return
+      // NEW-M7: a REMOTE share update that changed the open recipe's
+      // content under the reader says so — the view just refreshed to
+      // the merged result. Remote-only (the user's own save never
+      // trips it: its update carries a null origin, and openDetail
+      // after a save runs without the flag anyway).
+      if (
+        opts?.remoteRefresh &&
+        currentRef.current &&
+        recipeContentChanged(currentRef.current, recipe)
+      ) {
+        setError(MERGED_CONCURRENT_EDITS_NOTICE)
+      }
+      currentRef.current = recipe
       setCurrent(recipe)
       setView({ name: 'detail', id })
       window.scrollTo(0, 0)
@@ -346,13 +395,16 @@ export default function App() {
     })
     // Live refresh when a shared doc updates (local or remote edit).
     // Debounced: a burst of keystrokes or sync updates refreshes once.
-    const unsubscribe = onShareUpdate(() => {
+    // NEW-M7: the callback carries whether the update arrived over the
+    // wire — only a remote update re-reading a changed open detail
+    // shows the merged-edits notice (openDetail compares content).
+    const unsubscribe = onShareUpdate((remote) => {
       if (refreshTimer.current) clearTimeout(refreshTimer.current)
       refreshTimer.current = setTimeout(() => {
         void refresh()
         // If a detail view is open, re-read it so remote edits appear live.
         const id = detailIdRef.current
-        if (id) void openDetail(id).catch(() => undefined)
+        if (id) void openDetail(id, { remoteRefresh: remote }).catch(() => undefined)
       }, 800)
     })
     return () => {
@@ -542,9 +594,15 @@ export default function App() {
       // public (which only removes exposure) stays one tap too.
       if (tier === 'public' && recipe.visibility !== 'public') {
         const name = recipe.title || 'this recipe'
+        // L-NEW-10: the going-public confirm says so BEFORE the flip
+        // when friends shares are live — the old flow only told the
+        // user afterwards, in a banner that clears on the next action.
+        const friendsLive = (getRecipeKey(id)?.friends ?? []).length > 0
         if (
           !window.confirm(
-            `Make "${name}" public? Anyone with Longtable can find and read it, and it will be listed under your publishing account. You can make it private again later — but copies other people have saved stay theirs.`,
+            `Make "${name}" public? Anyone with Longtable can find and read it, and it will be listed under your publishing account. You can make it private again later — but copies other people have saved stay theirs.${
+              friendsLive ? ` ${FRIENDS_SHARES_LIVE_NOTICE}` : ''
+            }`,
           )
         ) {
           return
@@ -804,7 +862,17 @@ export default function App() {
   const handleShare = useCallback(async (id: string) => {
     try {
       const summary = summaries.find((s) => s.id === id)
-      const payload = await shareRecipe(id, summary?.title ?? 'Shared recipe')
+      // H5: pass the owner's DID so the payload is v2 and guests
+      // record provenance (a guest can never re-publish it as their
+      // own). Without an identity there is no owner to name, so the
+      // payload falls back to v1, ungated until re-shared.
+      const payload = await shareRecipe(
+        id,
+        summary?.title ?? 'Shared recipe',
+        undefined,
+        undefined,
+        identityRef.current?.did,
+      )
       setSharePayload(payload)
     } catch (e) {
       setError(friendlyError(e))
@@ -1068,6 +1136,7 @@ export default function App() {
           onBack={() => setView({ name: 'list' })}
           onSetVisibility={(r, tier) => void handleSetVisibility(view.id, r, tier)}
           onOpenPublishSettings={() => setPublishSettingsOpen(true)}
+          friendsShareCount={(getRecipeKey(view.id)?.friends ?? []).length}
         />
       )}
       {view.name === 'new' && (
