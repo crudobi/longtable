@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Recipe, VisibilityTier } from '../types'
 import { peerCount } from '../p2p/share'
+import { CookMode } from './CookMode'
 
 interface Props {
   recipe: Recipe
@@ -62,6 +63,16 @@ export function RecipeDetail({
     const t = setInterval(update, 2000)
     return () => clearInterval(t)
   }, [sharedRoom])
+  const [cooking, setCooking] = useState(false)
+  // Wave 7 (H11 / U-H4): cook mode replaces the detail view while
+  // cooking - same recipe, step by step, tap to advance.
+  if (cooking) {
+    return (
+      <div className="view" data-testid="recipe-detail">
+        <CookMode recipe={recipe} onClose={() => setCooking(false)} />
+      </div>
+    )
+  }
   return (
     <div className="view" data-testid="recipe-detail">
       <header className="app-header">
@@ -82,6 +93,10 @@ export function RecipeDetail({
           <button data-testid="share-friends" onClick={onShareFriends}>
             Share with friends
             <span className="btn-sub">Encrypted, only for friends you choose</span>
+          </button>
+          <button className="primary" data-testid="cook-mode-open" onClick={() => setCooking(true)}>
+            Cook
+            <span className="btn-sub">Step by step, screen stays awake</span>
           </button>
         </div>
       </header>

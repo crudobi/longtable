@@ -739,3 +739,58 @@ ol.edit-list {
   padding: 8px;
   margin: 4px 0;
 }
+
+/* Cook mode (Wave 7, H11 / U-H4): large-type step-by-step view for
+ * cooking - tap the step (or Next) to advance, tap an ingredient or
+ * a step in the list to check it off. */
+.cook-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cook-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.cook-header h2 {
+  margin: 0;
+}
+.cook-step {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--cream);
+  padding: 20px 16px;
+  cursor: pointer;
+}
+.cook-step-text {
+  font-size: 1.5rem;
+  line-height: 1.4;
+  margin: 8px 0;
+}
+.cook-ingredients,
+.cook-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cook-ingredients button,
+.cook-steps button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+}
+.cook-ingredients button.cook-checked,
+.cook-steps button.cook-checked {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.cook-description {
+  margin: 0;
+}
