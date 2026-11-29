@@ -1,18 +1,25 @@
 /**
  * L4 + N-A: the AppView's and the offline verifier's cidObjectToString
- * must agree on every vector — a live CID object, a v0 CID object, a
- * bare string, and three duck-type forgeries. The verifier's copy is
- * imported (its CLI entry is main-guarded, so importing it does not
- * run the audit). L9: canonicalCid agrees too — a v0 spelling and its
- * v1 spelling canonicalize to the same string on both sides.
+ * and canonicalCid must agree. Agreement is asserted by SOURCE SYNC:
+ * the two function bodies are extracted from their files and compared
+ * byte for byte. The verifier's copy is deliberately duplicated (it
+ * uses no AppView code by design), so a test that IMPORTED it would
+ * defeat the boundary — and it cannot import it anyway: appview vitest
+ * cannot load verify-public.mjs in a clean worktree (its
+ * @atproto/lexicon import resolves to the appview copy, whose CJS
+ * `require('./types')` fails under vite-node; CI 1e40d67 failed
+ * appview-tests 27s in on exactly this, while the same test passed
+ * locally where scripts/verify-public/node_modules exists). The
+ * AppView copy is exercised at runtime below (live CID objects,
+ * forgeries, v0/v1 canonicalization, best-effort passthrough);
+ * identical source plus a runtime-tested copy is the agreement proof.
+ * The verifier copy's runtime is proven by proof-public, which
+ * executes it as a plain-node CLI from the checkout.
  */
 import { describe, it, expect } from 'vitest'
+import fs from 'node:fs'
 import { CID } from 'multiformats/cid'
 import { cidObjectToString, canonicalCid } from '../device-signature.mjs'
-import {
-  cidObjectToString as cidObjectToStringVerify,
-  canonicalCid as canonicalCidVerify,
-} from '../../scripts/verify-public/verify-public.mjs'
 
 const V1_STR = 'bafybeie5nqv6kd3qnfjupgvz34woh3oksc3iau6abmyajn7qvtf6d2ho34'
 const V0_STR = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG'
@@ -60,27 +67,57 @@ const VECTORS = [
   ['missing multihash', { code: 0x70, version: 1, toString: () => V1_STR }, null],
 ]
 
-describe('cidObjectToString agreement (L4, N-A)', () => {
+describe('cidObjectToString (N-A)', () => {
   for (const [label, ref, expected] of VECTORS) {
-    it(`${label}: both implementations return ${JSON.stringify(expected)}`, () => {
+    it(`${label}: returns ${JSON.stringify(expected)}`, () => {
       expect(cidObjectToString(ref)).toBe(expected)
-      expect(cidObjectToStringVerify(ref)).toBe(expected)
     })
   }
 })
 
-describe('canonicalCid agreement (L9)', () => {
-  it('a v0 spelling and its v1 spelling canonicalize identically on both sides', () => {
+describe('canonicalCid (L9)', () => {
+  it('a v0 spelling and its v1 spelling canonicalize identically', () => {
     const expected = CID.parse(V0_STR).toV1().toString()
     expect(expected).toBe(V1_STR)
     expect(canonicalCid(V0_STR)).toBe(expected)
     expect(canonicalCid(V1_STR)).toBe(expected)
-    expect(canonicalCidVerify(V0_STR)).toBe(expected)
-    expect(canonicalCidVerify(V1_STR)).toBe(expected)
-    // Best-effort: an unparseable $link hashes as its raw string on
-    // both sides (L9 fix — CID.parse throwing broke every fixture
-    // $link in the client binding tests).
+    // Best-effort: an unparseable $link hashes as its raw string
+    // (L9 fix — CID.parse throwing broke every fixture $link in the
+    // client binding tests).
     expect(canonicalCid('not-a-cid')).toBe('not-a-cid')
-    expect(canonicalCidVerify('not-a-cid')).toBe('not-a-cid')
+  })
+})
+
+// Extract a top-level `export function NAME(...) { ... }` by brace
+// matching from its opening brace. The bodies contain no braces in
+// strings or comments, so a plain brace count is exact.
+function extractFunction(source, name) {
+  const start = source.indexOf(`export function ${name}`)
+  if (start < 0) throw new Error(`no export function ${name}`)
+  const open = source.indexOf('{', start)
+  let depth = 0
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === '{') depth++
+    if (source[i] === '}') {
+      depth--
+      if (depth === 0) return source.slice(start, i + 1)
+    }
+  }
+  throw new Error(`unbalanced braces in ${name}`)
+}
+
+describe('source sync (L4)', () => {
+  it('cidObjectToString and canonicalCid are byte-identical in both copies', () => {
+    const appview = fs.readFileSync(
+      new URL('../device-signature.mjs', import.meta.url),
+      'utf8',
+    )
+    const verifier = fs.readFileSync(
+      new URL('../../scripts/verify-public/verify-public.mjs', import.meta.url),
+      'utf8',
+    )
+    for (const name of ['cidObjectToString', 'canonicalCid']) {
+      expect(extractFunction(verifier, name)).toBe(extractFunction(appview, name))
+    }
   })
 })

@@ -198,10 +198,12 @@ function devicePublicKeyFromDid(deviceDid) {
 // uses no Longtable app/client/AppView code by design, and the two copies
 // must stay in sync — the same hash input on both sides). A bare string
 // ref, a missing ref, or any other shape is NOT a CID object.
-// Exported for the L4 shared-vector test (appview/test/cid-vectors):
-// the verifier's predicate and the AppView's must agree on every
-// vector. Deliberately duplicated with appview/device-signature.mjs,
-// not imported: this verifier uses no AppView code by design.
+// Exported so the L4 source-sync test (appview/test/cid-vectors) can
+// name the function it extracts: the verifier's predicate and the
+// AppView's must stay byte-identical. Deliberately duplicated with
+// appview/device-signature.mjs, not imported: this verifier uses no
+// AppView code by design (and appview vitest cannot import this file
+// in a clean worktree — see the test's header comment).
 export function cidObjectToString(ref) {
   if (ref === null || typeof ref !== 'object') return null
   if (typeof ref.code !== 'number' || typeof ref.version !== 'number') return null
