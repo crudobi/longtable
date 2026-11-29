@@ -131,9 +131,13 @@ export async function ingestClaim(claim) {
  * repo state before the next DID's reconcile could run (the 100 MiB
  * CAR cap bounds bytes, not record count). A reconcile now stops after
  * MAX_RECONCILE_RECORDS records or MAX_RECONCILE_MS milliseconds and
- * leaves the rest for the next periodic sweep — and, critically, SKIPS
- * the sweep-delete when it stops early, because `seen` is incomplete
- * and a sweep would delete rows for records it never looked at.
+ * leaves the rest for the next periodic sweep. The sweep-delete runs
+ * over the pass's VERIFIED INTERVAL only — (startRkey,
+ * lastHandledRkey] on a budget-broken pass, (startRkey, +inf) on a
+ * completing pass — because `seen` is incomplete and a full sweep
+ * would delete rows the budget never examined (the L15 failure: 4
+ * live rows). When the budget trips before any record is handled the
+ * interval is empty and the sweep is skipped entirely.
  * Defaults: 5000 records / 30 s — far above any real author's repo
  * (device-signature verification is sub-millisecond per record), low
  * enough that one DID cannot stall the queue for minutes.
@@ -499,7 +503,7 @@ export function createIngestor(
         budgetExceeded = true
         stats.budgetExceeded++
         log.warn?.(
-          `[appview] reconcile ${did}: budget exceeded after ${processed - 1} records (${maxReconcileRecords} records / ${maxReconcileMs} ms) — stopping early, sweep skipped`,
+          `[appview] reconcile ${did}: budget exceeded after ${processed - 1} records (${maxReconcileRecords} records / ${maxReconcileMs} ms) — stopping early, sweep limited to the verified interval`,
         )
         break
       }
@@ -562,19 +566,29 @@ export function createIngestor(
       delete cursors[did]
       saveReconcileCursors(reconcileCursorPath, cursors)
     }
-    // S15: on a budget break the sweep is skipped entirely — `seen`
-    // is incomplete, so sweeping would delete rows the budget never
-    // looked at. On a COMPLETING pass the sweep runs, but on a resumed
-    // pass `seen` only covers records after the resume cursor — rows
-    // at or below it were verified on earlier passes and must not be
-    // swept here. (A full interval sweep on the budget break itself
-    // was considered for L15 and set aside: it conflicts with S15's
-    // gated skip-on-break rule. The L15 fix is the resume cursor
-    // above — the tail gets indexed across passes, and deletions wait
-    // for a completing pass. A stale cursor needs no special case: a
-    // completing pass clears it, so the next pass is fresh with a full
-    // sweep and stale rows self-heal one pass later.)
-    const sweepSkipped = skipSweep || budgetExceeded
+    // S15 (contract changed 2026-11-29): the sweep runs over the
+    // VERIFIED INTERVAL of this pass, not over the whole repo. The
+    // verified range is (startRkey, lastHandledRkey] on a
+    // budget-broken pass — every recipe record in it was examined
+    // this pass (indexed into `seen`, or rejected with a recorded
+    // reason), so a row in it that is not in `seen` is a record that
+    // left the repo or failed verification and must go. Rows above
+    // lastHandledRkey were never reached and rows at or below
+    // startRkey were verified on earlier passes, so both are kept: a
+    // full sweep on a budget break would delete live rows above the
+    // break (the L15 failure — 4 live rows in the drafted design's
+    // test). On a COMPLETING pass there is no break, so the interval
+    // is (startRkey, +inf) and the sweep is the old full-tail sweep.
+    // When the budget trips before any record is handled
+    // (lastHandledRkey === null) the verified range is EMPTY — the
+    // unbounded case — and the sweep skips entirely, exactly as the
+    // old rule did. The skipSweep guard (no binding at all + recipes
+    // present = ambiguous evidence) still forces a full skip: with no
+    // bindings the interval's records were examined but not verified.
+    // (A stale cursor needs no special case: a completing pass clears
+    // it, so the next pass is fresh with a full sweep and stale rows
+    // self-heal one pass later.)
+    const sweepSkipped = skipSweep || (budgetExceeded && lastHandledRkey === null)
     let deleted = 0
     if (sweepSkipped) {
       stats.sweepSkipped++
@@ -585,6 +599,7 @@ export function createIngestor(
       for (const uri of index.listUrisByDid(did)) {
         const rkey = uri.split('/').pop()
         if (startRkey !== null && rkey <= startRkey) continue
+        if (budgetExceeded && rkey > lastHandledRkey) continue
         if (!seen.has(uri)) {
           // H1: the recipe left the index (unpublished / deleted) — its
           // media must stop being served too, not linger in the cache

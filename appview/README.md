@@ -109,10 +109,14 @@ rkeys. A record whose rkey differs is rejected the same way.
 One huge repo cannot head-of-line-block the shared queue (S15):
 a reconcile stops after 5000 records or 30 s (`MAX_RECONCILE_RECORDS`
 / `MAX_RECONCILE_MS` in `ingest.mjs`, overridable per ingestor) and
-leaves the rest for the next periodic sweep — and it SKIPS the
-sweep-delete when it stops early, because `seen` is incomplete and a
-sweep would delete rows the budget never examined
-(`budgetExceeded: true` in the result, counted in stats).
+leaves the rest for the next periodic sweep. The sweep-delete on a
+stopped-early pass runs over the pass's verified interval only —
+records after the resume cursor up to the last handled rkey — because
+`seen` is incomplete and a full sweep would delete rows the budget
+never examined (the L15 failure: 4 live rows). When the budget trips
+before any record is handled the interval is empty and the sweep is
+skipped entirely (`budgetExceeded: true` in the result, counted in
+stats).
 
 Two exceptions to the sweep, both fail-closed the other way. First, NO
 pubkey binding at all (`missing-binding`: no binding record at any

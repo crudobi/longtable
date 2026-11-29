@@ -77,7 +77,7 @@ describe('S15: per-repo reconcile budget (record count and wall time)', () => {
     expect(MAX_RECONCILE_MS).toBe(30_000)
   })
 
-  it('record cap: stops after the budget, reports it, and skips the sweep', async () => {
+  it('record cap: stops after the budget, reports it, and sweeps only the verified interval', async () => {
     const [a, b, c] = three()
     state.records = [binding, recipeEntry(a), recipeEntry(b), recipeEntry(c)]
     ingestor = ingestorWith({ maxReconcileRecords: 1 })
@@ -87,7 +87,10 @@ describe('S15: per-repo reconcile budget (record count and wall time)', () => {
     // processed counts the record that tripped the budget (2 = one
     // handled + the one that stopped the loop).
     expect(res.processed).toBe(2)
-    expect(res.sweepSkipped).toBe(true)
+    // The interval sweep runs over (null, Alpha]: Alpha is in `seen`,
+    // so nothing is deleted — but the sweep is no longer skipped.
+    expect(res.sweepSkipped).toBe(false)
+    expect(res.deleted).toBe(0)
     // maxRecords 1 handles exactly one record (Alpha); Beta is the
     // record that trips the budget, Gamma is never reached.
     expect(index.count()).toBe(1)

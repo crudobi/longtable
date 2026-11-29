@@ -145,21 +145,27 @@ describe('reconcile resume cursor (L15)', () => {
     ]
   }
 
-  it('resumes across budget-limited passes; the sweep waits for a completing pass (S15)', async () => {
+  it('resumes across budget-limited passes; each pass sweeps only its verified interval (S15)', async () => {
     state.records = fiveRecipes()
     const ingestor = ingestorWithBudget(2)
     // Pass 1: covers lt-r1..lt-r2, cursor saved at lt-r2.
     const res1 = await ingestor.reconcileRepo(DID)
     expect(res1.budgetExceeded).toBe(true)
     expect(res1.resumedFrom).toBeNull()
+    expect(res1.sweepSkipped).toBe(false)
+    expect(res1.deleted).toBe(0)
     expect(index.count()).toBe(2)
-    // R1 is deleted from the repo before pass 2 — but the
-    // budget-break pass skips the sweep (S15), so its row stays.
+    // R1 is deleted from the repo before pass 2 — but its row is
+    // below the resume cursor (lt-r2), outside pass 2's verified
+    // interval, so the interval sweep leaves it.
     state.records = state.records.filter((r) => r.rkey !== 'lt-r1')
-    // Pass 2: resumes after lt-r2, covers lt-r3..lt-r4; R1's row survives (sweep skipped).
+    // Pass 2: resumes after lt-r2, covers lt-r3..lt-r4; R1's row survives
+    // (below the cursor, outside the verified interval).
     const res2 = await ingestor.reconcileRepo(DID)
     expect(res2.budgetExceeded).toBe(true)
     expect(res2.resumedFrom).toBe('lt-r2')
+    expect(res2.sweepSkipped).toBe(false)
+    expect(res2.deleted).toBe(0)
     expect(index.count()).toBe(4)
     expect(index.search({ q: 'R1' })).toHaveLength(1)
     // Pass 3: resumes after lt-r4, covers lt-r5, completes, cursor clears.
@@ -177,6 +183,121 @@ describe('reconcile resume cursor (L15)', () => {
     expect(index.count()).toBe(4)
     expect(index.search({ q: 'R1' })).toHaveLength(0)
     expect(index.search({ q: 'R5' })).toHaveLength(1)
+  })
+})
+
+
+describe('interval-scoped sweep on budget break (S15 contract change)', () => {
+  let index, state, device, cursorPath
+  beforeEach(() => {
+    index = new RecipeIndex(':memory:')
+    state = { records: [] }
+    device = makeDevice()
+    cursorPath = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-reconcile-cursor-')) + '/cursors.json'
+  })
+  afterEach(() => index.close())
+
+  function ingestorWithBudget(maxReconcileRecords) {
+    return createIngestor({
+      index,
+      repoStateProvider: fakeProvider(state),
+      pdsUrl: 'http://localhost:2583',
+      log: { info() {}, warn() {}, error() {} },
+      maxReconcileRecords,
+      reconcileCursorPath: cursorPath,
+    })
+  }
+
+  // Recipes R1..Rn plus the binding, rkeys lt-r1..lt-rn (rkey ===
+  // longtableId, S16).
+  function recipes(n) {
+    const binding = { collection: 'kitchen.longtable.pubkey', rkey: 'self', cid: 'cid-pk', record: bindingRecord(device, DID) }
+    const out = [binding]
+    for (let i = 1; i <= n; i++) {
+      out.push({ collection: 'kitchen.longtable.recipe', rkey: 'lt-r' + i, cid: 'cid-' + i, record: signedRecipeRecord(device, DID, 'R' + i, [i + ' egg']) })
+    }
+    return out
+  }
+
+  function dropFromRepo(rkey) {
+    state.records = state.records.filter((r) => r.rkey !== rkey)
+  }
+
+  it('budget-broken pass purges stale rows inside the verified interval and keeps live rows above the break', async () => {
+    // The L15 regression case: a full sweep on this pass would delete
+    // the 4 live rows above the break (R4..R7 — in the repo, indexed,
+    // but never examined, so not in `seen`) plus the stale R2 row.
+    // The interval sweep deletes exactly the 1 stale row.
+    state.records = recipes(7)
+    const full = ingestorWithBudget(5000)
+    await full.reconcileRepo(DID)
+    expect(index.count()).toBe(7)
+    dropFromRepo('lt-r2')
+    const budgeted = ingestorWithBudget(2)
+    const res = await budgeted.reconcileRepo(DID)
+    expect(res.budgetExceeded).toBe(true)
+    expect(res.processed).toBe(3)
+    // Only R1 and R3 were examined: `seen` holds exactly those two,
+    // so the 4 live rows above the break survive ONLY because the
+    // sweep is bounded by lastHandledRkey (lt-r3).
+    expect(res.total).toBe(2)
+    expect(res.sweepSkipped).toBe(false)
+    expect(res.deleted).toBe(1)
+    expect(index.count()).toBe(6)
+    expect(index.search({ q: 'R2' })).toHaveLength(0)
+    for (const n of [1, 3, 4, 5, 6, 7]) {
+      expect(index.search({ q: 'R' + n })).toHaveLength(1)
+    }
+  })
+
+  it('resumed pass purges stale rows inside its interval only', async () => {
+    state.records = recipes(6)
+    const full = ingestorWithBudget(5000)
+    await full.reconcileRepo(DID)
+    expect(index.count()).toBe(6)
+    dropFromRepo('lt-r4')
+    // Pass 1: handles R1..R2, trips on R3; R4 is above the cursor so
+    // its stale row survives this pass.
+    const budgeted = ingestorWithBudget(2)
+    const res1 = await budgeted.reconcileRepo(DID)
+    expect(res1.budgetExceeded).toBe(true)
+    expect(res1.deleted).toBe(0)
+    expect(index.count()).toBe(6)
+    expect(index.search({ q: 'R4' })).toHaveLength(1)
+    // Pass 2: resumes after lt-r2, handles R3 and R5, trips on R6.
+    // Verified interval is (lt-r2, lt-r5]: R4's row is inside it and
+    // not in `seen`, so it is purged; R1/R2 are below the cursor and
+    // R6 is above the break, so both survive.
+    const res2 = await budgeted.reconcileRepo(DID)
+    expect(res2.budgetExceeded).toBe(true)
+    expect(res2.resumedFrom).toBe('lt-r2')
+    expect(res2.total).toBe(2)
+    expect(res2.sweepSkipped).toBe(false)
+    expect(res2.deleted).toBe(1)
+    expect(index.count()).toBe(5)
+    expect(index.search({ q: 'R4' })).toHaveLength(0)
+    for (const n of [1, 2, 3, 5, 6]) {
+      expect(index.search({ q: 'R' + n })).toHaveLength(1)
+    }
+  })
+
+  it('empty interval: budget trips before any record is handled, sweep skipped', async () => {
+    // The unbounded case: nothing was handled, so the verified range
+    // is empty and the sweep must skip — not sweep everything.
+    state.records = recipes(3)
+    const full = ingestorWithBudget(5000)
+    await full.reconcileRepo(DID)
+    expect(index.count()).toBe(3)
+    dropFromRepo('lt-r2')
+    const budgeted = ingestorWithBudget(0)
+    const res = await budgeted.reconcileRepo(DID)
+    expect(res.budgetExceeded).toBe(true)
+    expect(res.processed).toBe(1)
+    expect(res.total).toBe(0)
+    expect(res.sweepSkipped).toBe(true)
+    expect(res.deleted).toBe(0)
+    expect(index.count()).toBe(3)
+    expect(index.search({ q: 'R2' })).toHaveLength(1)
   })
 })
 
