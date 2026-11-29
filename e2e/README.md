@@ -207,6 +207,41 @@ curl -s http://127.0.0.1:4723/status | head -c 200
 - Emulator + `system-images;android-35;google_apis;x86_64` under `$ANDROID_HOME`
 - Temurin JDK 21 (`JAVA_HOME` for sdkmanager/avdmanager)
 
+## Chromedriver drift (WebView automation)
+
+When an emulator's Chrome/WebView auto-updates past the cached
+chromedriver, WebView automation fails with "No Chromedriver found"
+(the Nov 28 failure: emulator Chrome 133 vs cached driver v124).
+Handling, decided Wave 6 (option (a) — pre-seed the cache per Chrome
+version as drift appears):
+
+- Find the version Appium needs: it names it in the "No Chromedriver
+  found" error in the Appium log (per-run file
+  `fleet-logs/<ts>/appium.log` since Wave 6, rel NEW-L25).
+- Pre-seed it (idempotent — re-downloads even when cached, installs
+  mode 755):
+
+      cd ~/.appium/node_modules/appium-uiautomator2-driver/node_modules/appium-chromedriver
+      node --input-type=module -e "import {ChromedriverStorageClient} from './build/lib/storage-client/storage-client.js'; const c = new ChromedriverStorageClient(); console.log(await c.syncDrivers({versions: ['133.0.6943.126']}));"
+
+  (Replace the version with the one Appium asked for.)
+- Cache dir: `.../appium-chromedriver/chromedriver/linux/` (currently
+  holds `chromedriver-linux64_v124.0.6367.207` and
+  `chromedriver-linux64_v133.0.6943.126`, verified 2026-11-28).
+
+Why not the alternatives: option (b) (disable WebView auto-update on
+the emulators) was rejected — it freezes the WebView at an old
+version and diverges from real devices. Option (c) ("fix
+storage-client selection") does NOT apply to the installed
+appium-chromedriver 9.0.18: its `retrieveMapping` already fetches
+BOTH the Googleapis XML and the ChromeLabs JSON in parallel and
+merges them. A dry check 2026-11-28 proved autodownload CAN discover
+Chrome 133 today (133.x entries incl. linux64 in the mapping), so the
+Nov 28 failure was not reproducible — most likely a transient
+mapping-fetch failure, not a selection bug. If autodownload fails
+again while the mapping HAS the version, that points at the fetch
+(two URLs, either may fail) rather than the selection.
+
 ## Storage-migration testing (from Phase 1 on)
 
 The harness supports upgrade testing: install APK N (seed data via the suite),

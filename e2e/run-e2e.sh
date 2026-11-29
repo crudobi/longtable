@@ -11,6 +11,10 @@ set -u
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SELF_DIR/.." && pwd)
 ROOT=${LT_ROOT:-$(cd "$REPO/../.." && pwd)}
+# NEW-L25: Appium log for a server this script starts, in the
+# same per-run fleet-logs family as run-fleet.sh (parameterised
+# via APPIUM_LOG_DIR, never a literal ops path).
+APPIUM_LOG_DIR="${APPIUM_LOG_DIR:-$ROOT/ops/longtable-ci/fleet-logs/$(date +%Y%m%d-%H%M%S)}"
 EMU=${LT_EMU:-$ROOT/tools/android-emu/emu.sh}
 E2E_DIR=$REPO/e2e
 APK="${1:-${LT_APK:-$ROOT/builds/longtable/longtable-debug.apk}}"
@@ -31,7 +35,8 @@ if ! curl -sf --max-time 3 http://127.0.0.1:4723/status > /dev/null 2>&1; then
   # Appium 3.x gates the chromedriver download (needed for WEBVIEW contexts)
   # behind the 'uiautomator2:chromedriver_autodownload' insecure feature;
   # without it, webview automation fails with "No Chromedriver found".
-  tmux new -s longtable-appium -d "env ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT JAVA_HOME=$JAVA_HOME PATH=/usr/local/bin:/usr/bin:/bin appium server --address 127.0.0.1 --port 4723 --allow-insecure uiautomator2:chromedriver_autodownload"
+  mkdir -p "$APPIUM_LOG_DIR"
+  tmux new -s longtable-appium -d "env ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT JAVA_HOME=$JAVA_HOME PATH=/usr/local/bin:/usr/bin:/bin appium server --address 127.0.0.1 --port 4723 --allow-insecure uiautomator2:chromedriver_autodownload --log \"$APPIUM_LOG_DIR/appium.log\""
   ok=0
   for i in $(seq 1 30); do
     sleep 2
