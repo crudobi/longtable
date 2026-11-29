@@ -94,6 +94,17 @@ async function backToList() {
 
 async function cancelForm() {
   await (await $d('//button[contains(., "Cancel")]')).click();
+  // Wave 7 (U-M4): cancelling a dirty form asks first — confirm the
+  // discard when the dialog appears, then the list returns. A clean
+  // form leaves at once, so poll briefly instead of waiting it out.
+  for (let i = 0; i < 10; i++) {
+    const confirm = await $d('[data-testid="confirm-ok"]');
+    if (await confirm.isExisting()) {
+      await confirm.click();
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
   await el('[data-testid="recipe-list"]');
 }
 
