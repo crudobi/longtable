@@ -281,8 +281,27 @@ export function createIngestor(
     budgetExceeded: 0,
     sweepSkipped: 0,
     mediaPurged: 0,
+    // NEW-M13: firehose frames coalesced (a reconcile for the DID was
+    // already queued/running) and frames dropped by queue backpressure.
+    coalesced: 0,
+    dropped: 0,
     lastReconcileAt: null,
   }
+  // NEW-M13 — DIDs with a reconcile currently queued or running.
+  // handleFrame coalesces on this set (a burst of commits for one DID
+  // enqueues one reconcile, not one per frame); reconcileAllDids
+  // skips DIDs already in it; ingestClaim registers its own reconcile
+  // so a concurrent firehose frame for the same DID coalesces instead
+  // of duplicating it. A DID leaves the set when its reconcile
+  // finishes, so the next frame for it enqueues fresh.
+  const pendingReconciles = new Set()
+  // NEW-M13 — queue-depth backpressure: at most this many distinct
+  // DIDs may have a reconcile queued/running. Past the cap a frame is
+  // dropped (counted in stats.dropped, logged with the depth) — the
+  // hourly sweep re-verifies, so a dropped frame is a delay, not a
+  // loss. 1000 is far above any real author count and bounds the
+  // promise chain a firehose storm can build.
+  const MAX_QUEUED_RECONCILES = 1000
   // H3 cursor state: last seen commit seq (resumed on restart), the
   // last time it was flushed to disk, and whether a stale cursor was
   // already dropped once this process (so the fallback cannot loop).
@@ -526,7 +545,9 @@ export function createIngestor(
    * claimed bytes). Reconcile additionally enforces the device
    * signature (see reconcileRepo): a record present in the repo but
    * failing device verification is dropped there, so ingestClaim reports
-   * indexed:false with reason 'device-signature-rejected'.
+   * indexed:false with reason 'device-signature-rejected' — or
+   * 'validation-rejected' when reconcile dropped it in validation
+   * (D5: validation runs before the signature check).
    *
    * Sweep-skip + periodic sweep (N1 / M-N5, S2): a *missing* pubkey
    * binding is ambiguous (the binding commit may not have arrived yet),
@@ -564,18 +585,36 @@ export function createIngestor(
     // finishing last could delete a record the fresh one just indexed.
     // `queue` takes the caught copy so a throwing reconcile never
     // poisons the chain; `run` itself is awaited, so its error still
-    // propagates to this caller exactly as before.
+    // propagates to this caller exactly as before. NEW-M13: the DID
+    // registers in the pending set for the reconcile's duration, so a
+    // concurrent firehose frame for it coalesces instead of queueing
+    // a duplicate full reconcile.
+    pendingReconciles.add(did)
     const run = queue.then(() => reconcileRepo(did))
     queue = run.catch(() => {})
-    const reconciled = await run
+    const reconciled = await run.finally(() => {
+      pendingReconciles.delete(did)
+    })
     const uri = `at://${did}/${collection}/${rkey}`
     const indexed = collection === RECIPE_COLLECTION && index.hasUri(uri)
     if (!reconciled.ok) {
       return { indexed: false, verified: true, claimedCid, reason: 'verification-failed' }
     }
     if (!indexed && collection === RECIPE_COLLECTION) {
-      // The record IS in the verified repo state, but reconcile dropped it:
-      // the only gate left after CID equality is the device signature.
+      // The record IS in the verified repo state, but reconcile dropped
+      // it. D5: the drop is NOT always the device signature —
+      // validateRecipeRecord (Int M1/S16) runs BEFORE any crypto check,
+      // so a validation drop was misreported as
+      // 'device-signature-rejected'. reconcile already counts the two
+      // classes separately: a validation drop with no signature drop
+      // reports 'validation-rejected'; anything else keeps the
+      // signature label. (The validation-first order is unchanged —
+      // only this reason string.) The tampered-claim test still sees
+      // 'device-signature-rejected': a well-formed tampered record
+      // passes validation and genuinely fails the signature check.
+      if (reconciled.validationRejected > 0 && reconciled.signatureRejected === 0) {
+        return { indexed: false, verified: true, claimedCid, reason: 'validation-rejected' }
+      }
       return { indexed: false, verified: true, claimedCid, reason: 'device-signature-rejected' }
     }
     return { indexed, verified: true, claimedCid }
@@ -597,8 +636,29 @@ export function createIngestor(
     if (!ops.some((op) => isWantedPath(op?.path))) return false
     const did = body.repo
     if (typeof did !== 'string' || !did.startsWith('did:')) return false
+    // NEW-M13 — coalesce per DID: a burst of commits for one DID (bulk
+    // publish, or firehose replay after a cursor drop) used to enqueue
+    // one full-repo reconcile per frame, and each reconcile re-verifies
+    // all records. A DID with a reconcile already queued or running is
+    // skipped — the in-flight reconcile reads the CURRENT repo state,
+    // so it already covers the newer commits.
+    if (pendingReconciles.has(did)) {
+      stats.coalesced++
+      return true
+    }
+    // NEW-M13 — queue-depth backpressure: past the cap the frame is
+    // dropped (counted + logged with the depth). The hourly sweep
+    // re-verifies, so a dropped frame is a delay, not a loss.
+    if (pendingReconciles.size >= MAX_QUEUED_RECONCILES) {
+      stats.dropped++
+      log.warn?.(`[appview] firehose queue full (${pendingReconciles.size} DIDs) — dropping reconcile for ${did}`)
+      return true
+    }
     // Serialize reconciles so overlapping commits for many repos stay ordered.
-    queue = queue.then(() => reconcileRepo(did)).catch(() => {})
+    pendingReconciles.add(did)
+    queue = queue.then(() => reconcileRepo(did)).catch(() => {}).finally(() => {
+      pendingReconciles.delete(did)
+    })
     return true
   }
 
@@ -686,36 +746,51 @@ export function createIngestor(
    * while the cursor resumes the live firehose itself.)
    */
   async function reconcileAllDids() {
-    const run = queue.then(async () => {
-      const results = []
-      for (const did of index.listDids()) {
+    // N-L1 — per-DID queue items. The old shape ran all DIDs inside ONE
+    // serialized queue task, so a sweep blocked the queue for N×30s
+    // (the S15 per-repo budget bounds one repo, not the sweep), and the
+    // sweep chained behind the queue. One queue item per DID lets
+    // firehose reconciles interleave between sweep DIDs; a DID with a
+    // reconcile already pending is skipped (NEW-M13 coalescing — the
+    // pending reconcile reads current state). The caller still awaits
+    // the whole sweep; only the queue occupancy changes.
+    const results = []
+    for (const did of index.listDids()) {
+      if (pendingReconciles.has(did)) {
+        stats.coalesced++
+        continue
+      }
+      pendingReconciles.add(did)
+      const run = queue.then(async () => {
         try {
-          results.push(await reconcileRepo(did))
+          return await reconcileRepo(did)
         } catch (err) {
           stats.rejected++
           log.warn?.(`[appview] reconcile-all ${did} failed: ${err?.message ?? err}`)
-          results.push({ ok: false, did, error: String(err?.message ?? err) })
+          return { ok: false, did, error: String(err?.message ?? err) }
+        } finally {
+          pendingReconciles.delete(did)
         }
-      }
-      // H1: after the sweep, drop cached blobs no indexed recipe
-      // references anymore (orphans from pre-gating fetches and from
-      // rows swept above whose purge ran per-recipe — this is the
-      // backstop for both).
-      if (media) {
-        try {
-          const purged = media.purgeUnreferenced(index)
-          if (purged > 0) {
-            stats.mediaPurged += purged
-            log.info?.(`[appview] reconcile-all: purged ${purged} unreferenced media blob(s)`)
-          }
-        } catch (err) {
-          log.warn?.(`[appview] reconcile-all: media orphan purge failed: ${err?.message ?? err}`)
+      })
+      queue = run.catch(() => {})
+      results.push(await run)
+    }
+    // H1: after the sweep, drop cached blobs no indexed recipe
+    // references anymore (orphans from pre-gating fetches and from
+    // rows swept above whose purge ran per-recipe — this is the
+    // backstop for both).
+    if (media) {
+      try {
+        const purged = media.purgeUnreferenced(index)
+        if (purged > 0) {
+          stats.mediaPurged += purged
+          log.info?.(`[appview] reconcile-all: purged ${purged} unreferenced media blob(s)`)
         }
+      } catch (err) {
+        log.warn?.(`[appview] reconcile-all: media orphan purge failed: ${err?.message ?? err}`)
       }
-      return results
-    })
-    queue = run.catch(() => {})
-    return run
+    }
+    return results
   }
 
   /**
@@ -768,6 +843,10 @@ export function createIngestor(
     close,
     get pending() {
       return queue
+    },
+    /** NEW-M13: DIDs with a reconcile currently queued or running. */
+    get queuedReconciles() {
+      return pendingReconciles.size
     },
     /** H3: last seen firehose commit seq (null when no cursor yet). */
     get firehoseSeq() {

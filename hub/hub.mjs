@@ -173,29 +173,103 @@ function writeStatusInner() {
   return status
 }
 
+// N-L9 — in-process restart cap. The restart counter already resets
+// after 60 s uptime and the backoff caps at 30 s, but there was no max
+// restart count: a standalone run could restart a crashing child
+// forever while still reporting "up". The systemd unit
+// (StartLimitBurst=5 / StartLimitIntervalSec=300) is the only circuit
+// breaker, and the unit is not enabled on fleet hubs — so the cap lives
+// here too, mirroring the unit's numbers: more than 5 restarts of one
+// child inside 5 minutes means the child is crash-looping, and the
+// supervisor exits non-zero so supervision notices instead of spinning.
+// (A child crashing on a ~60 s period never trips this, same as the
+// unit's own limiter — that is a slow flap, not a crash loop.)
+const MAX_CHILD_RESTARTS = 5
+const RESTART_WINDOW_MS = 5 * 60_000
+
+// One failure episode schedules at most one restart: a spawn failure
+// emits BOTH 'error' and 'exit' on the ChildProcess, so both handlers
+// call this and the restart-timer guard deduplicates them. The cap
+// counts restart events per child inside the window.
+function scheduleChildRestart(id, cmd, argv, opts) {
+  const entry = children.get(id)
+  if (!entry || shuttingDown) return
+  if (entry.restartTimer) return
+  const uptime = Date.now() - entry.lastStart
+  if (uptime > 60_000) entry.restarts = 0
+  entry.restarts++
+  entry.restartTimes.push(Date.now())
+  while (entry.restartTimes.length > 0 && entry.restartTimes[0] < Date.now() - RESTART_WINDOW_MS) {
+    entry.restartTimes.shift()
+  }
+  if (entry.restartTimes.length > MAX_CHILD_RESTARTS) {
+    console.error(
+      `[hub] ${id} restarted ${entry.restartTimes.length} times in ${RESTART_WINDOW_MS / 1000}s — ` +
+        'crash-looping; exiting non-zero so supervision notices (fix the child, then restart the hub)',
+    )
+    shutdown('restart-limit', 1)
+    return
+  }
+  const delay = Math.min(30_000, 1000 * 2 ** Math.min(entry.restarts, 5))
+  console.error(`[hub] ${id} restart #${entry.restarts} in ${delay}ms`)
+  entry.restartTimer = setTimeout(() => {
+    entry.restartTimer = null
+    if (!shuttingDown) {
+      startChild(id, cmd, argv, opts)
+      writeStatus()
+    }
+  }, delay)
+  writeStatus()
+}
+
 function startChild(id, cmd, argv, opts = {}) {
-  const entry = children.get(id) ?? { restarts: 0, lastStart: 0 }
+  const entry = children.get(id) ?? { restarts: 0, lastStart: 0, restartTimes: [], restartTimer: null }
   entry.lastStart = Date.now()
+  entry.restartTimer = null
   const proc = spawn(cmd, argv, { cwd: opts.cwd ?? BUNDLE_ROOT, env: { ...process.env, ...opts.env }, stdio: 'inherit' })
   entry.proc = proc
   children.set(id, entry)
   console.info(`[hub] started ${id} (pid ${proc.pid})`)
   proc.on('exit', (code, signal) => {
     if (shuttingDown) return
-    const uptime = Date.now() - entry.lastStart
-    if (uptime > 60_000) entry.restarts = 0
-    entry.restarts++
-    const delay = Math.min(30_000, 1000 * 2 ** Math.min(entry.restarts, 5))
-    console.error(`[hub] ${id} exited (code=${code} signal=${signal}); restart #${entry.restarts} in ${delay}ms`)
-    setTimeout(() => {
-      if (!shuttingDown) {
-        startChild(id, cmd, argv, opts)
-        writeStatus()
-      }
-    }, delay)
-    writeStatus()
+    console.error(`[hub] ${id} exited (code=${code} signal=${signal})`)
+    scheduleChildRestart(id, cmd, argv, opts)
+  })
+  // D2: a spawn failure (ENOENT/EACCES/EMFILE) emits 'error' on the
+  // ChildProcess; with no listener it throws and kills the supervisor
+  // — taking down signaling + TURN + AppView + web + PDS with it,
+  // while the orphaned children keep running and nothing restarts
+  // them. Treat it like an exit: same backoff + restart cap.
+  proc.on('error', (err) => {
+    if (shuttingDown) return
+    console.error(`[hub] ${id} failed to spawn (${err?.code ?? err?.message ?? err})`)
+    scheduleChildRestart(id, cmd, argv, opts)
   })
   return proc
+}
+
+// D2: startup pre-flight — a missing child entry point used to surface
+// only as a spawn ENOENT (killing the supervisor via the unhandled
+// 'error' event) or as an opaque crash-loop. Fail fast with the exact
+// path before any child starts, so a bad reinstall is a clear startup
+// error, not a dead supervisor.
+function checkChildEntries() {
+  const entries = [
+    ['web', path.join(HUB_DIR, 'web-server.mjs')],
+    ['signaling', path.join(BUNDLE_ROOT, 'signaling', 'server.mjs')],
+    ...(pdsEnabled ? [['atproto', path.join(BUNDLE_ROOT, 'services', 'atproto-testnet', 'start.mjs')]] : []),
+    ['appview', path.join(BUNDLE_ROOT, 'appview', 'index.mjs')],
+    ...(tlsProxies ? [['tls-appview', path.join(BUNDLE_ROOT, 'services', 'atproto-testnet', 'tls-proxy.mjs')]] : []),
+  ]
+  const missing = entries.filter(([, file]) => !fs.existsSync(file))
+  if (missing.length > 0) {
+    console.error(
+      '[hub] cannot start: missing child entry point(s):\n' +
+        missing.map(([id, file]) => `  ${id}: ${file}`).join('\n') +
+        '\nCheck the install (re-pack + reinstall the hub) or the config.',
+    )
+    process.exit(2)
+  }
 }
 
 // ---------------------------------------------------------------- TURN ----
@@ -320,6 +394,7 @@ const webTlsEnv =
 // Blocker #14: the web child serves the hub health endpoint (/healthz)
 // from the supervisor's status file — it needs the path, not a guess.
 const hubStatusFile = path.join(DATA_DIR, 'hub-status.json')
+checkChildEntries()
 startChild('web', process.execPath, [path.join(HUB_DIR, 'web-server.mjs')], {
   env: { WEB_PORT: String(webPort), WEB_ROOT: webRoot, HUB_STATUS_FILE: hubStatusFile, ...webTlsEnv },
 })
@@ -483,7 +558,7 @@ console.info(
 )
 
 // ------------------------------------------------------------- shutdown ----
-function shutdown(signal) {
+function shutdown(signal, code = 0) {
   if (shuttingDown) return
   shuttingDown = true
   console.info(`[hub] ${signal} — stopping children`)
@@ -502,9 +577,9 @@ function shutdown(signal) {
         /* already gone */
       }
     }
-    process.exit(0)
+    process.exit(code)
   }, 5000).unref()
-  setTimeout(() => process.exit(0), 5500).unref()
+  setTimeout(() => process.exit(code), 5500).unref()
 }
 process.on('SIGINT', () => shutdown('SIGINT'))
 process.on('SIGTERM', () => shutdown('SIGTERM'))

@@ -27,9 +27,14 @@ const NEW_APK = process.env.APK || path.join(LT_ROOT, 'builds/longtable/longtabl
 const PKG = 'kitchen.longtable.app';
 const SERIAL = process.env.SERIAL || 'emulator-5554';
 const ADB = LT_ADB;
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const TITLE = 'Migration Soup';
 
-const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8' });
+const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8', timeout: ADB_TIMEOUT_MS });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const results = [];
@@ -213,7 +218,7 @@ async function main() {
 
   await step('no fatal crash', async () => {
     const out = execFileSync(ADB, ['-s', SERIAL, 'logcat', '-d'], {
-      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: ADB_TIMEOUT_MS,
     });
     const fatals = out.split('\n').filter((l) => l.includes('FATAL EXCEPTION') && l.includes(PKG));
     assert(fatals.length === 0, fatals[0]);

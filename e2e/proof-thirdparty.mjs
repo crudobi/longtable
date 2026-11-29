@@ -36,6 +36,11 @@ const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB = process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const APK = process.env.APK || path.join(LT_ROOT, 'builds/longtable/longtable-debug.apk')
 const ACTIVITY = 'kitchen.longtable.app.MainActivity'
 const ACCOUNTS = JSON.parse(
@@ -91,8 +96,8 @@ function runClient(args, env = {}) {
 }
 
 async function main() {
-  execFileSync(ADB, ['-s', 'emulator-5554', 'install', '-r', APK])
-  execFileSync(ADB, ['-s', 'emulator-5554', 'shell', 'pm', 'clear', 'kitchen.longtable.app'])
+  execFileSync(ADB, ['-s', 'emulator-5554', 'install', '-r', APK], { timeout: ADB_TIMEOUT_MS })
+  execFileSync(ADB, ['-s', 'emulator-5554', 'shell', 'pm', 'clear', 'kitchen.longtable.app'], { timeout: ADB_TIMEOUT_MS })
   console.log('APK installed, app data cleared on emulator-5554')
 
   const driver = await remote({

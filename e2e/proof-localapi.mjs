@@ -33,10 +33,15 @@ const APK = process.env.APK || path.join(LT_ROOT, 'builds/longtable/longtable-de
 const PKG = 'kitchen.longtable.app';
 const SERIAL = 'emulator-5554';
 const ADB = LT_ADB;
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const CLIENT = path.join(LT_REPO, 'examples/localhost-api/client.mjs');
 const PORT = 17337;
 const BASE = `http://127.0.0.1:${PORT}`;
-const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8' });
+const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8', timeout: ADB_TIMEOUT_MS });
 
 const results = [];
 async function step(name, fn) {

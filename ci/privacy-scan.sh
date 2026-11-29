@@ -3,7 +3,20 @@
 #
 # Usage:
 #   privacy-scan.sh [--secrets FILE] [--patterns FILE] [--allowlist FILE]
-#                   [--generic-only] [--rev <rev>] <target>
+#                   [--generic-only] [--secrets-only] [--exclude GLOB]...
+#                   [--rev <rev>] <target>
+#   --exclude drops directory-mode files whose target-relative path
+#   matches the shell glob (repeatable). Write the glob to match at
+#   any depth, e.g. --exclude '*pds-data/*' for a data dir,
+#   --exclude '*turnserver.conf' for a 0600 secret holder - a glob
+#   starting '*/' only matches files below a directory. It applies
+#   to both the generic and the secrets pass, and
+#   only in directory mode - a single file named on the command line is
+#   always scanned, and --rev mode scans the whole tree.
+#   --secrets-only skips the generic-pattern pass (secrets literals
+#   only): the ops-dir credential pass needs it, because generic
+#   classes (IPs, hostnames in logs) are endemic to ops tooling and
+#   cannot gate that directory (see ci/README.md "Ops-dir scan").
 #   <target> is a directory (scans its tracked + untracked non-ignored
 #   files via git ls-files, or all files if it is not a repo) or a
 #   single file (e.g. release notes). With --rev, <target> must be a git
@@ -48,6 +61,8 @@ PATTERNS=""
 ALLOWLIST=""
 SECRETS=""
 GENERIC_ONLY=0
+SECRETS_ONLY=0
+EXCLUDES=()
 REV=""
 TARGET=""
 
@@ -57,9 +72,11 @@ while [ $# -gt 0 ]; do
     --patterns)  [ $# -ge 2 ] || { echo "privacy-scan: --patterns needs a value" >&2; exit 2; }; PATTERNS=$2; shift 2 ;;
     --allowlist) [ $# -ge 2 ] || { echo "privacy-scan: --allowlist needs a value" >&2; exit 2; }; ALLOWLIST=$2; shift 2 ;;
     --generic-only) GENERIC_ONLY=1; shift ;;
+    --secrets-only) SECRETS_ONLY=1; shift ;;
+    --exclude)   [ $# -ge 2 ] || { echo "privacy-scan: --exclude needs a value" >&2; exit 2; }; EXCLUDES+=("$2"); shift 2 ;;
     --rev)       [ $# -ge 2 ] || { echo "privacy-scan: --rev needs a value" >&2; exit 2; }; REV=$2; shift 2 ;;
     -h|--help)
-      sed -n '2,44p' "${BASH_SOURCE[0]}"
+      sed -n '2,55p' "${BASH_SOURCE[0]}"
       exit 0 ;;
     --) shift; break ;;
     -*) echo "privacy-scan: unknown option $1" >&2; exit 2 ;;
@@ -159,6 +176,27 @@ filter_secrets() {
   done < "$raw"
 }
 
+# --exclude: true when path matches any --exclude glob (shell case
+# against the target-relative path). Directory mode only.
+excluded() {
+  local f=$1 g
+  for g in "${EXCLUDES[@]}"; do
+    case "$f" in $g) return 0 ;; esac
+  done
+  return 1
+}
+
+# Drop excluded entries from a NUL-separated file list (in place).
+filter_excluded0() {
+  local list=$1 kept="$1.kept" f
+  [ "${#EXCLUDES[@]}" = 0 ] && return 0
+  : > "$kept"
+  while IFS= read -r -d '' f; do
+    excluded "$f" || printf '%s\0' "$f" >> "$kept"
+  done < "$list"
+  mv "$kept" "$list"
+}
+
 if [ -n "$REV" ]; then
   # --- revision mode: git grep at <rev> in TARGET (a git repo) ---
   [ -d "$TARGET" ] || { echo "privacy-scan: --rev target is not a directory: $TARGET" >&2; exit 2; }
@@ -193,8 +231,13 @@ if [ -n "$REV" ]; then
 elif [ -f "$TARGET" ]; then
   # --- single-file mode (e.g. release notes) ---
   FILE_COUNT=1
-  grep -HInoE -f "$TMP/patterns" -- "$TARGET" > "$TMP/generic_raw" || true
-  filter_generic "$TMP/generic_raw"
+  if [ "$SECRETS_ONLY" = 0 ]; then
+    # N-L6: -a - a binary single file must still be searched for
+    # generic classes (a PEM header in a NUL-containing file used to
+    # be missed; the secrets pass already used -a).
+    grep -HInoaE -f "$TMP/patterns" -- "$TARGET" > "$TMP/generic_raw" || true
+    filter_generic "$TMP/generic_raw"
+  fi
   if [ -n "$SECRETS" ]; then
     # -a: a binary single file (e.g. a keystore passed directly) must
     # still be searched for secrets literals (S30, same blind spot as
@@ -211,9 +254,13 @@ elif [ -d "$TARGET" ]; then
     # files, so a secret in a new file passed a local scan.
     # Gitignored files stay out deliberately (see the header comment).
     (cd "$TARGET" && git ls-files --cached --others --exclude-standard -z > "$TMP/files0")
+    filter_excluded0 "$TMP/files0"
     FILE_COUNT=$(tr -cd '\0' < "$TMP/files0" | wc -c)
-    (cd "$TARGET" && xargs -r -0 grep -HInoE -f "$TMP/patterns" -- < "$TMP/files0" > "$TMP/generic_raw" || true)
-    filter_generic "$TMP/generic_raw"
+    if [ "$SECRETS_ONLY" = 0 ]; then
+      # N-L6: -a, same as the secrets pass below.
+      (cd "$TARGET" && xargs -r -0 grep -HInoaE -f "$TMP/patterns" -- < "$TMP/files0" > "$TMP/generic_raw" || true)
+      filter_generic "$TMP/generic_raw"
+    fi
     if [ -n "$SECRETS" ]; then
       # -a: binary files in the tree must still be searched for secrets
       # literals (S30; grep without -a reports no match on binary input).
@@ -221,12 +268,19 @@ elif [ -d "$TARGET" ]; then
       filter_secrets "$TMP/secrets_raw"
     fi
   else
-    (cd "$TARGET" && find . -type f -not -path './.git/*' -not -path '*/node_modules/*' -printf '%P\0' | xargs -r -0 grep -HInoE -f "$TMP/patterns" -- > "$TMP/generic_raw" || true)
-    FILE_COUNT=$(cd "$TARGET" && find . -type f -not -path './.git/*' -not -path '*/node_modules/*' | wc -l)
-    filter_generic "$TMP/generic_raw"
+    (cd "$TARGET" && find . -type f -not -path './.git/*' -not -path '*/node_modules/*' -printf '%P\0' > "$TMP/files0")
+    filter_excluded0 "$TMP/files0"
+    FILE_COUNT=$(tr -cd '\0' < "$TMP/files0" | wc -c)
+    if [ "$SECRETS_ONLY" = 0 ]; then
+      # N-L6: -a, same as the secrets pass below.
+      (cd "$TARGET" && xargs -r -0 grep -HInoaE -f "$TMP/patterns" -- < "$TMP/files0" > "$TMP/generic_raw" || true)
+      filter_generic "$TMP/generic_raw"
+    fi
     if [ -n "$SECRETS" ]; then
       # -a: binary files must still be searched for secrets literals (S30).
-      (cd "$TARGET" && find . -type f -not -path './.git/*' -not -path '*/node_modules/*' -printf '%P\0' | xargs -r -0 grep -HInioaF -f "$SECRETS" -- 2>/dev/null || true)  > "$TMP/secrets_raw"
+      # The secrets pass shares the same (exclusion-filtered) file list
+      # as the generic pass above, so --exclude applies to both.
+      (cd "$TARGET" && xargs -r -0 grep -HInioaF -f "$SECRETS" -- < "$TMP/files0" 2>/dev/null || true) > "$TMP/secrets_raw"
       filter_secrets "$TMP/secrets_raw"
     fi
   fi

@@ -24,7 +24,12 @@ const APK = process.env.APK || path.join(LT_ROOT, 'builds/longtable/longtable-de
 const PKG = 'kitchen.longtable.app';
 const SERIAL = 'emulator-5554';
 const ADB = LT_ADB;
-const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8' });
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
+const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8', timeout: ADB_TIMEOUT_MS });
 
 const results = [];
 async function step(name, fn) {
@@ -176,7 +181,7 @@ async function main() {
 
   await step('no fatal crash', async () => {
     const out = execFileSync(ADB, ['-s', SERIAL, 'logcat', '-d'], {
-      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: ADB_TIMEOUT_MS,
     });
     const fatals = out.split('\n').filter((l) => l.includes('FATAL EXCEPTION') && l.includes(PKG));
     assert(fatals.length === 0, fatals[0]);

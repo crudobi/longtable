@@ -30,6 +30,11 @@ const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB = process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const HUB_A_DIR = process.env.HUB_A_DIR ?? path.join(LT_ROOT, 'hubs/hub-a')
 const HUB_B_DIR = process.env.HUB_B_DIR ?? path.join(LT_ROOT, 'hubs/hub-b')
 
@@ -246,7 +251,10 @@ async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
       const items = await driver.$$('[data-testid="friend-item"]')
       return items.length >= 1
     },
-    120000,
+    // NEW-L27: 90s, aligned with the inviter's pairing clock (was
+    // 120s — a longer guest wait can only expire after the inviter
+    // has already given up; the fresh-invite retry is the backstop).
+    90000,
   )
   const secs = ((Date.now() - t0) / 1000).toFixed(1)
   if (!ok) throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
@@ -287,7 +295,7 @@ async function shelfHas(driver, title) {
 async function main() {
   // Clean slate on all three devices (app data only; CA store untouched).
   for (const serial of ['emulator-5554', 'emulator-5556', 'emulator-5558']) {
-    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'])
+    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'], { timeout: ADB_TIMEOUT_MS })
   }
   console.log('app data cleared on 5554/5556/5558')
 

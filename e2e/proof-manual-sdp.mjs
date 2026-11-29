@@ -32,6 +32,11 @@ const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB = process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 
 const results = []
 function step(name, ok, detail = '') {
@@ -170,7 +175,7 @@ async function setTextarea(driver, testid, value) {
 async function main() {
   // Clean slate on both devices (app data only; CA store untouched).
   for (const serial of ['emulator-5554', 'emulator-5556']) {
-    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'])
+    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'], { timeout: ADB_TIMEOUT_MS })
   }
   console.log('app data cleared on 5554/5556')
 

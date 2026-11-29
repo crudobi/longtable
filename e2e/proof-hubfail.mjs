@@ -37,6 +37,11 @@ const LT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB = process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const HUB_A_DIR = process.env.HUB_A_DIR ?? path.join(LT_ROOT, 'hubs/hub-a')
 const HUB_B_DIR = process.env.HUB_B_DIR ?? path.join(LT_ROOT, 'hubs/hub-b')
 
@@ -155,7 +160,7 @@ async function makeSession(udid) {
 }
 
 async function forceRestartApp(udid) {
-  execFileSync(ADB, ['-s', udid, 'shell', 'am', 'force-stop', 'kitchen.longtable.app'])
+  execFileSync(ADB, ['-s', udid, 'shell', 'am', 'force-stop', 'kitchen.longtable.app'], { timeout: ADB_TIMEOUT_MS })
   await sleep(1000)
   return makeSession(udid)
 }
@@ -496,7 +501,9 @@ async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
       await keepaliveTick(idleDriver, idleLabel)
     }
     return hasFriend()
-  }, 100000)
+  // NEW-L27: 90s, aligned with the inviter's pairing clock (was
+  // 100s — see proof-friends.mjs).
+  }, 90000)
   const secs = ((Date.now() - t0) / 1000).toFixed(1)
   if (!ok) throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
   console.log(`pairing: guest join completed in ${secs}s`)
@@ -596,7 +603,7 @@ async function floorDiagnostics(driver, payload) {
 
 async function main() {
   for (const serial of ['emulator-5554', 'emulator-5556']) {
-    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'])
+    execFileSync(ADB, ['-s', serial, 'shell', 'pm', 'clear', 'kitchen.longtable.app'], { timeout: ADB_TIMEOUT_MS })
   }
   console.log('app data cleared on 5554/5556')
 

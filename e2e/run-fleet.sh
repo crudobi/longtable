@@ -212,7 +212,11 @@ ensure_appium() {
   fi
   say "appium: starting (tmux longtable-appium)"
   tmux kill-session -t longtable-appium 2>/dev/null || true
-  tmux new -s longtable-appium -d "env ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT JAVA_HOME=$JAVA_HOME PATH=/usr/local/bin:/usr/bin:/bin appium server --address 127.0.0.1 --port 4723 --allow-insecure uiautomator2:chromedriver_autodownload"
+  # NEW-L25: Appium logs to a per-run file under LOGDIR (parameterised
+  # via FLEET_LOG_DIR, never a literal ops path). An already-running
+  # Appium (port check above) keeps its own logging — the --log only
+  # applies to a server this script starts.
+  tmux new -s longtable-appium -d "env ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT JAVA_HOME=$JAVA_HOME PATH=/usr/local/bin:/usr/bin:/bin appium server --address 127.0.0.1 --port 4723 --allow-insecure uiautomator2:chromedriver_autodownload --log \"$LOGDIR/appium.log\""
   wait_http http://127.0.0.1:4723/status 30 || { say "ERROR: appium did not start" >&2; return 1; }
 }
 

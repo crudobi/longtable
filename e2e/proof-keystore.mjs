@@ -41,6 +41,11 @@ const LT_ROOT = process.env.LT_ROOT ?? path.resolve(LT_REPO, '..', '..')
 const LT_ADB =
   process.env.ADB ?? path.join(LT_ROOT, 'tools/android-sdk/platform-tools/adb')
 const ADB = LT_ADB
+// Hang protection (Wave 6): every synchronous adb call is bounded —
+// a hung adb used to block the proof stage forever. 300s is far
+// above normal adb latency (seconds) and far below the 1500s
+// stage timeout; Node throws ETIMEDOUT on expiry.
+const ADB_TIMEOUT_MS = 300_000
 const APK = process.env.APK
 if (!APK) {
   console.error('APK env is required (new-build APK under test)')
@@ -72,7 +77,7 @@ function step(name, ok, detail = '') {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const sha256 = (s) => createHash('sha256').update(s, 'utf8').digest('hex')
-const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8' })
+const adb = (...args) => execFileSync(ADB, ['-s', SERIAL, ...args], { encoding: 'utf8', timeout: ADB_TIMEOUT_MS })
 
 // base58btc (same alphabet as src/identity/codec.ts) — derives the
 // did:key DID from a raw identity secret, so the migration phase can

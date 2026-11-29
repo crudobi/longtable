@@ -24,8 +24,38 @@
 # $STATE/logs/). Exit 0 = clean, known-baseline-only, or baseline
 # established with --establish-baseline; exit 1 = new hits (needs human
 # review), missing baseline (re-run with --establish-baseline after a
-# human has reviewed the current hits), or baseline hits removed
-# (history rewritten or baseline stale — needs human review).
+# human has reviewed the current hits), baseline hits removed
+# (history rewritten or baseline stale — needs human review), or a
+# dirty ops-dir credential pass (see below).
+#
+# Ops-dir credential pass (sec D3, Wave 6): the nightly run also scans
+# the ops dir itself ($STATE/..) for credential literals, because the
+# D3 leak was three stale TURN logs at 0644 in the ops dir — outside
+# every repo/history gate. A full --secrets scan of the ops dir
+# returns 10,760 hits in 1,714 files (measured 2026-11-28), dominated
+# by internal-path echoes in run logs, so a blanket generic gate over
+# the ops dir cannot pass; this pass is credential-literals only
+# (lines 2,3,7,8 of privacy-secrets, derived at runtime and
+# length-checked so a reordered secrets file fails closed) plus a
+# mode audit of the documented 0600 holders. The documented holders
+# and pds-data are excluded from the scan; anything else holding a
+# credential literal makes the run dirty (result ops-dirty, exit 1).
+# No baseline for the ops pass: the ops dir has no known-good state.
+# Lines 1,4,5,6 of privacy-secrets (hostname + internal paths) are
+# NOT credentials; the repo/history gates remain the publication
+# boundary for them. Testnet line updated 2026-11-28 (Wave 6 resume re-seed):
+# privacy-secrets now holds the post-reseed seed password and
+# OPS_CRED_LENS is 19/24/48/48, so the gate covers the current
+# testnet password.
+# EXCLUDED from the ops pass (2026-11-28, user decision 1a):
+# /store/muscle/ops/longtable-history-backup-20261015.bundle (the
+# pre-scrub git bundle, box-only by design) and
+# $STATE/work/history-scan-mirror (the scan's own git mirror) -- the
+# file-level ops scan must never read either. The mirror is still the
+# git repo for the --rev history pass above (fetch + git grep, output
+# class-only); the exclusion covers only the file-level ops pass.
+# Reproduce: the ops invocation below carries both --exclude globs;
+# the standalone ops scan uses the same two globs (see ci/README.md).
 # A missing baseline is NEVER silently re-established: deleting the
 # baseline plus introducing a leak would otherwise make the leak
 # "known" on the next run (S14).
@@ -40,7 +70,7 @@ while [ $# -gt 0 ]; do
     --repo)  [ $# -ge 2 ] || { echo "history-scan: --repo needs a value" >&2; exit 2; }; REPO=$2; shift 2 ;;
     --state) [ $# -ge 2 ] || { echo "history-scan: --state needs a value" >&2; exit 2; }; STATE=$2; shift 2 ;;
     --establish-baseline) ESTABLISH_BASELINE=1; shift ;;
-    -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "${BASH_SOURCE[0]}"; exit 0 ;;
     --) shift; break ;;
     -*) echo "history-scan: unknown option $1" >&2; exit 2 ;;
     *) echo "history-scan: unexpected argument $1" >&2; exit 2 ;;
@@ -199,6 +229,68 @@ PYEOF
 MSG_HIT_COUNT=$(wc -l < "$TMP/msg_hitlines")
 echo "history-scan: $MSG_HIT_COUNT distinct message hits"
 
+# --- ops-dir credential pass (sec D3) --------------------------------------
+# See the header comment. Credential literals only, plus a mode audit
+# of the holders. Any hit outside a holder, or any holder with the
+# wrong mode, makes the run dirty (ops-dirty, exit 1). A derivation
+# failure is a config error (exit 2), like the other config errors
+# in this script — it must never silently report clean.
+OPS_RESULT="clean"
+OPS_HIT_COUNT=0
+OPS_HITS_JSON="[]"
+OPS_MODE_BAD=""
+OPS_DIR=$(cd "$STATE/.." && pwd)
+[ -d "$OPS_DIR" ] || { echo "history-scan: ops dir missing: $OPS_DIR" >&2; exit 2; }
+OPS_SECRETS="$TMP/ops-secrets"
+sed -n '2p;3p;7p;8p' "$STATE/privacy-secrets" > "$OPS_SECRETS"
+# Length guard: privacy-secrets lines 2,3,7,8 are the credentials
+# (burned TURN credential, testnet password, dev TURN password,
+# keystore password) and must be 19/24/48/48 chars. A reordered
+# secrets file, or a rotated credential, fails closed here — update
+# OPS_CRED_LENS in this script when a credential rotates, never
+# silently scan the wrong lines.
+OPS_CRED_LENS="19 24 48 48"
+_ops_i=1
+for _len in $OPS_CRED_LENS; do
+  _actual=$(awk -v n="$_ops_i" 'NR==n {print length($0); exit}' "$OPS_SECRETS")
+  [ "$_actual" = "$_len" ] || { echo "history-scan: ops credential derivation failed: line $_ops_i of the derived secrets file is ${_actual:-0} chars, expected $_len — privacy-secrets was reordered or a credential rotated; update OPS_CRED_LENS in ci/history-scan.sh" >&2; exit 2; }
+  _ops_i=$((_ops_i + 1))
+done
+OPS_SCAN_OUT="$TMP/ops_scan_out"
+ops_rc=0
+"$SCANNER_DIR/privacy-scan.sh" --secrets "$OPS_SECRETS" --secrets-only \
+  --exclude '*turnserver.conf' --exclude '*dev-turn-password' \
+  --exclude '*ci.env' --exclude '*key.properties' \
+  --exclude '*privacy-secrets' --exclude '*upload-keystore.jks' \
+  --exclude '*accounts.json' --exclude '*pds-data/*' \
+  --exclude '*longtable-history-backup-20261015.bundle' \
+  --exclude '*history-scan-mirror/*' \
+  "$OPS_DIR" > "$OPS_SCAN_OUT" 2>&1 || ops_rc=$?
+[ "$ops_rc" = 2 ] && { echo "history-scan: ops scan config error; aborting" >&2; exit 2; }
+grep -E ':(secret|secret-binary)$' "$OPS_SCAN_OUT" | sort -u > "$TMP/ops_hitlines" || true
+OPS_HIT_COUNT=$(wc -l < "$TMP/ops_hitlines")
+if [ "$OPS_HIT_COUNT" -gt 0 ]; then
+  OPS_RESULT="dirty"
+  OPS_HITS_JSON=$(python3 -c 'import json,sys; print(json.dumps([l.rstrip("\n") for l in open(sys.argv[1]) if l.strip()]))' "$TMP/ops_hitlines")
+  echo "history-scan: ops-dir credential pass: $OPS_HIT_COUNT hits outside holders (see $TMP/ops_hitlines, recorded in history-scan.json)"
+fi
+# Mode audit: every holder present must be 0600. A missing holder is
+# logged and skipped (not a leak); a present holder with wider mode
+# is dirty — the D3 logs were 0644.
+for _holder in "$STATE/turnserver.conf" "$STATE/dev-turn-password" "$STATE/ci.env" "$STATE/key.properties" "$STATE/privacy-secrets" "$STATE/upload-keystore.jks" "$OPS_DIR/longtable-atproto/accounts.json"; do
+  if [ -e "$_holder" ]; then
+    _mode=$(stat -c %a "$_holder")
+    [ "$_mode" = 600 ] || OPS_MODE_BAD="$OPS_MODE_BAD $_holder:$_mode"
+  else
+    echo "history-scan: ops holder absent, skipped: $_holder"
+  fi
+done
+if [ -n "$OPS_MODE_BAD" ]; then
+  OPS_RESULT="dirty"
+  echo "history-scan: ops-dir credential pass: holders with wrong mode:$OPS_MODE_BAD"
+fi
+echo "history-scan: ops-dir credential pass result=$OPS_RESULT hits=$OPS_HIT_COUNT"
+
 FINISHED=$(date -Iseconds)
 NEW_HITS="[]"
 NEW_MSG_HITS="[]"
@@ -271,9 +363,19 @@ PYEOF
   fi
 fi
 
-python3 - "$STATUS" "$STARTED" "$FINISHED" "$HEAD" "$REV_COUNT" "$HIT_COUNT" "$MSG_HIT_COUNT" "$RESULT" "$NEW_HITS" "$NEW_MSG_HITS" "$LOG" <<'PYEOF'
+# The ops pass has no baseline: a dirty ops dir fails the run even
+# when the history comparison is clean (or a baseline was just
+# established — never bless a dirty ops dir with a fresh baseline).
+if [ "$OPS_RESULT" = "dirty" ]; then
+  if [ "$RESULT" = "known" ] || [ "$RESULT" = "baseline-established" ]; then
+    RESULT="ops-dirty"
+  fi
+  echo "history-scan: ops-dir credential pass DIRTY (hits=$OPS_HIT_COUNT mode violations:$OPS_MODE_BAD)"
+fi
+
+python3 - "$STATUS" "$STARTED" "$FINISHED" "$HEAD" "$REV_COUNT" "$HIT_COUNT" "$MSG_HIT_COUNT" "$RESULT" "$NEW_HITS" "$NEW_MSG_HITS" "$LOG" "$OPS_RESULT" "$OPS_HITS_JSON" "$OPS_HIT_COUNT" "$OPS_MODE_BAD" <<'PYEOF'
 import json, sys
-status_path, started, finished, head, revs, hits, msg_hits, result, new_hits_json, new_msg_hits_json, log = sys.argv[1:12]
+status_path, started, finished, head, revs, hits, msg_hits, result, new_hits_json, new_msg_hits_json, log, ops_result, ops_hits_json, ops_hit_count, ops_mode_bad = sys.argv[1:16]
 rec = {
     "scanned_at": started,
     "finished_at": finished,
@@ -285,6 +387,10 @@ rec = {
     "new_hits": json.loads(new_hits_json),
     "new_message_hits": json.loads(new_msg_hits_json),
     "log": log,
+    "ops_result": ops_result,
+    "ops_hits": json.loads(ops_hits_json),
+    "ops_hit_count": int(ops_hit_count),
+    "ops_mode_bad": ops_mode_bad,
 }
 with open(status_path, "w") as f:
     json.dump(rec, f, indent=2)
@@ -295,6 +401,10 @@ echo "history-scan: result=$RESULT hits=$HIT_COUNT message_hits=$MSG_HIT_COUNT r
 echo "history-scan: result=$RESULT hits=$HIT_COUNT message_hits=$MSG_HIT_COUNT revs=$REV_COUNT log=$LOG"
 if [ "$RESULT" = dirty ]; then
   echo "history-scan: NEW HITS NEED HUMAN REVIEW — see $STATUS" >&2
+  exit 1
+fi
+if [ "$RESULT" = ops-dirty ]; then
+  echo "history-scan: OPS-DIR CREDENTIAL PASS DIRTY — see $STATUS" >&2
   exit 1
 fi
 if [ "$RESULT" = missing-baseline ]; then

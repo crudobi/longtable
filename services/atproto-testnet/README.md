@@ -124,3 +124,21 @@ Point the app's publish settings at https://10.0.2.2:2584 and its AppView
 URL at https://10.0.2.2:3211 when testing on the emulator. Host-side tools
 keep using the plain http URLs. (e2e/proof-public.mjs depends on both
 proxies running.)
+
+## Managed systemd unit (Wave 6)
+
+The testnet runs as the user unit `longtable-pds` (least privilege, no
+sudo), not a tmux session:
+
+    services/atproto-testnet/install-pds-unit.sh   # render + enable (does NOT start)
+    systemctl --user start longtable-pds           # stop the tmux lt-pds FIRST (ports 2582/2583)
+    systemctl --user status longtable-pds
+    cd services/atproto-testnet && node smoke.mjs  # login -> put -> get -> list -> delete
+
+The unit uses the same data dir (`ops/longtable-atproto/pds-data`) and
+the same log (`ops/longtable-atproto/pds.log`) as the old tmux run, so
+the AppView's persisted firehose cursor resumes without a reset —
+never delete `pds-data` while converting; a snapshot backup
+(`pds-data-backup-<date>`) is taken first. Stop is clean (start.mjs
+handles SIGTERM); a crash-looping PDS stays failed under systemd's
+default start limit until an operator resets it.

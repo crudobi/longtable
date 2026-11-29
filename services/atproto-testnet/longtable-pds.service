@@ -1,0 +1,33 @@
+# longtable-pds.service — Longtable ATProto testnet (PLC + PDS, no AppView).
+#
+# User unit (least privilege): runs as the installing user, no sudo.
+# Installed by services/atproto-testnet/install-pds-unit.sh, which
+# renders @CI_ROOT@ — the repo carries no literal host paths.
+#
+# Restart=on-failure with systemd's default start limit: a
+# crash-looping PDS stays failed until an operator resets it
+# (fail-closed, like the hub supervisor's in-process restart cap).
+# Stop is clean: start.mjs handles SIGTERM/SIGINT, closes the
+# network, and exits 0, so `systemctl --user stop` loses no data.
+# The PDS data dir is preserved across restarts, so the AppView's
+# persisted firehose cursor (ops/longtable-appview/firehose-cursor.json)
+# resumes without a reset — never delete pds-data while converting.
+[Unit]
+Description=Longtable ATProto testnet (PLC + PDS, no AppView)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@CI_ROOT@/code/longtable/services/atproto-testnet
+Environment=PDS_DATA_DIR=@CI_ROOT@/ops/longtable-atproto/pds-data
+Environment=PLC_PORT=2582
+Environment=PDS_PORT=2583
+ExecStart=/usr/local/bin/node start.mjs
+StandardOutput=append:@CI_ROOT@/ops/longtable-atproto/pds.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

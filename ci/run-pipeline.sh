@@ -221,6 +221,25 @@ pinned_scanner_check() {
 # (rev, line, class) match via filter_mapped_hits; anything else fails
 # the run. A missing/unreadable baseline filters nothing (fail closed).
 # See ci/README.md.
+# N-F: pinned-scanner freshness gate. The pipeline scans with the
+# hash-pinned scanner (H3), not the worktree's own ci/ copy — so a
+# commit that changes the scanner must be re-pinned by hand
+# (ci/pin-scanner.sh) or this stage fails the run BEFORE the
+# secret-scan runs against a stale gate. Compares the three pinned
+# files against the worktree's ci/ copies byte for byte. The manifest
+# check (pinned_scanner_check) still runs inside do_secret_scan.
+do_scanner_fresh() {
+  local f
+  pinned_scanner_check || return 1
+  for f in privacy-scan.sh privacy-patterns privacy-allowlist; do
+    [ -f "$WT/ci/$f" ] || { ci_say "scanner-fresh: $WT/ci/$f missing"; return 1; }
+    cmp -s "$PINNED_SCANNER_DIR/$f" "$WT/ci/$f" || {
+      ci_say "scanner-fresh: pinned scanner lags the worktree ($f differs) — re-pin with: ci/pin-scanner.sh --rev $TARGET_HASH (operator, by hand, after reviewing the scanner diff)"
+      return 1
+    }
+  done
+  ci_say "scanner-fresh: pinned scanner matches $WT/ci"
+}
 do_secret_scan() {
   pinned_scanner_check || return 1
   "$PINNED_SCANNER_DIR/privacy-scan.sh" --secrets "$STATE/privacy-secrets" "$WT" || return 1
@@ -644,7 +663,14 @@ retry_proof() { # label, command... — run; on failure retry in place
   local label=$1; shift
   local attempt=1 rc=0
   while :; do
-    "$@"
+    # Hang protection (parked item, Wave 6): a hung proof used to run
+    # forever — retry_proof had no timeout and the sync adb calls it
+    # wraps are unguarded. 1500s matches the pipeline's existing
+    # per-stage convention; --kill-after=30s escalates a child that
+    # ignores SIGTERM. A timeout is a failure like any other, so it
+    # still gets the one in-place retry: worst case per proof stage
+    # is (retries+1) x 1500s before the stage fails.
+    timeout --kill-after=30s 1500s "$@"
     rc=$?
     if [ "$rc" = "0" ]; then return 0; fi
     if [ "$attempt" -gt "$PIPELINE_PROOF_RETRIES" ]; then return "$rc"; fi
@@ -652,8 +678,23 @@ retry_proof() { # label, command... — run; on failure retry in place
     attempt=$((attempt + 1))
   done
 }
-do_e2e()       { retry_proof e2e-gate "$REPO/e2e/run-e2e.sh" "$WT/$APK_REL"; }
-do_migration() { (cd "$REPO/e2e" && retry_proof migration-proof env APK="$WT/$APK_REL" node proof-migration.mjs); }
+# Proof scripts run from the run's pinned checkout ($WT), not the live
+# tree: a mid-run push must not change what a run tests (the
+# e33e928/8dcd22c hazard). LT_ROOT stays the real muscle root — the
+# proof scripts derive ops/, tools/ and builds/ from it, and those
+# dirs are not in git, so they cannot come from the worktree.
+# Residual (documented, not fixed here): already-running shared
+# services (lt-appview, lt-signaling, lt-pds, Appium) are reused via
+# port checks and still run live-checkout code; pinning the proof
+# scripts closes the executed-code hazard, not service-code drift.
+do_e2e()       { retry_proof e2e-gate env LT_ROOT="$ROOT" "$WT/e2e/run-e2e.sh" "$WT/$APK_REL"; }
+do_migration() {
+  # e2e/ has its own deps (webdriverio); install them in the worktree
+  # when absent — the live tree's e2e/node_modules is never reused, so
+  # the proof runs the pinned package.json + lockfile.
+  (cd "$WT/e2e" && { [ -d node_modules ] || npm ci --no-audit --no-fund; }) &&
+  (cd "$WT/e2e" && retry_proof migration-proof env APK="$WT/$APK_REL" LT_ROOT="$ROOT" node proof-migration.mjs)
+}
 # The fleet suite (e2e/run-fleet.sh) is driven stage-by-stage so
 # status.json keeps per-proof granularity. The pipeline already holds
 # pipeline.lock, so the orchestrator runs with LT_FLEET_NO_LOCK=1 (its
@@ -662,13 +703,13 @@ do_migration() { (cd "$REPO/e2e" && retry_proof migration-proof env APK="$WT/$AP
 # fails halfway with emulators already booted.
 do_fleet_provision() {
   FLEET_UP=1
-  APK="$WT/$APK_REL" LT_FLEET_NO_LOCK=1 "$REPO/e2e/run-fleet.sh" provision
+  APK="$WT/$APK_REL" LT_FLEET_NO_LOCK=1 LT_ROOT="$ROOT" "$WT/e2e/run-fleet.sh" provision
 }
 do_proof() { # proof-name — retried in place on failure (Rel L8, see retry_proof)
-  retry_proof "$1" env APK="$WT/$APK_REL" LT_FLEET_NO_LOCK=1 "$REPO/e2e/run-fleet.sh" run "$1"
+  retry_proof "$1" env APK="$WT/$APK_REL" LT_FLEET_NO_LOCK=1 LT_ROOT="$ROOT" "$WT/e2e/run-fleet.sh" run "$1"
 }
 do_fleet_teardown() {
-  LT_FLEET_NO_LOCK=1 "$REPO/e2e/run-fleet.sh" teardown
+  LT_FLEET_NO_LOCK=1 LT_ROOT="$ROOT" "$WT/e2e/run-fleet.sh" teardown
 }
 
 # A4: signed release. Runs AFTER release-build (hooks-off web bundle
@@ -1080,6 +1121,7 @@ run_one() {
   {
     ci_say "run $run_id commit $TARGET_HASH (full log: $log)"
     ci_stage checkout        do_checkout  &&
+    ci_stage scanner-fresh   do_scanner_fresh &&
     ci_stage secret-scan     do_secret_scan &&
     ci_stage legacy-hub-digests do_legacy_digests &&
     ci_stage version-guard   do_version_guard &&
