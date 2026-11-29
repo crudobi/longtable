@@ -23,8 +23,21 @@
  *   - Migration is Keystore-authoritative and idempotent. On first
  *     run after upgrade each legacy localStorage value is written to
  *     the Keystore, verified by read-back, and only then cleared from
- *     localStorage. A value already in the Keystore always wins over
- *     a localStorage copy, which can only be stale.
+ *     localStorage. A value already in the Keystore wins over an
+ *     UNMARKED localStorage copy, which can only be stale (a write
+ *     that landed in the Keystore before a kill skipped the clear).
+ *     A localStorage copy carrying a pending-write marker may be
+ *     NEWER than the Keystore value — written while the Keystore was
+ *     unavailable (degraded mode) or while a Keystore write was still
+ *     unconfirmed — and wins instead (M-NEW-4).
+ *   - Write-through (N-B): a secret write lands in localStorage
+ *     synchronously with a pending-write marker, and the copy is
+ *     cleared once the Keystore write confirms. A failed Keystore
+ *     write therefore leaves the value durable in localStorage
+ *     instead of only in the in-memory mirror, and the next launch's
+ *     migration moves it into the Keystore. The copy lives in
+ *     plaintext localStorage only until the flush confirms — the
+ *     documented cost of surviving a kill in that window.
  *   - Degraded mode, never a broken app. When the Keystore is
  *     unavailable (no native plugin on web/PWA, Keystore locked or
  *     corrupt), secrets keep working from localStorage exactly as
@@ -60,6 +73,24 @@ export const SECRET_KEYS: ReadonlySet<string> = new Set([
 export const MIGRATION_MARKER_KEY = 'longtable:secrets-migrated-v1'
 
 /**
+ * Non-secret marker suffix (M-NEW-4 / N-B): `<secret-key>.degraded-write`
+ * holds an ISO timestamp. It is written synchronously next to any
+ * localStorage copy of a secret whose Keystore write is unconfirmed —
+ * a degraded-mode write (Keystore unavailable) or a write-through copy
+ * awaiting its Keystore flush. Its presence tells migration the
+ * localStorage copy MAY be newer than the Keystore value, so migration
+ * prefers it when the two differ. It carries no secret material (a
+ * timestamp only) and is cleared with the localStorage copy once the
+ * Keystore write confirms.
+ */
+export const DEGRADED_WRITE_MARKER_SUFFIX = '.degraded-write'
+
+/** The marker key for a secret key's pending localStorage copy. */
+export function degradedWriteMarkerKey(key: string): string {
+  return `${key}${DEGRADED_WRITE_MARKER_SUFFIX}`
+}
+
+/**
  * Whether a key holds secret material and must route to the Keystore
  * (H9): the crown-jewel keys themselves, plus their quarantine copies
  * (`<secret-key>.corrupt-<fnv-hex>`, see src/store/corrupt.ts). A
@@ -89,6 +120,7 @@ export interface SecretBackend {
 export type SecretMigrationOutcome =
   | 'moved' // legacy localStorage value moved to the secure store
   | 'moved-early-write' // value written before init finished; mirror was authoritative
+  | 'moved-degraded' // marked localStorage copy was newer than the Keystore value; it wins (M-NEW-4)
   | 'already-secure' // secure store already held it (re-run / second launch)
   | 'absent' // no value anywhere; nothing to move
   | 'failed' // secure write or read-back verification failed; legacy copy kept
@@ -138,6 +170,13 @@ export interface SecretStoreHandle {
   secretsStatus(): Promise<SecretsStatus>
   isSecureStoreAvailable(): Promise<boolean>
   readSecureStoreRaw(key: string): Promise<string | null>
+  /**
+   * Whether a full migration ran on this device before (H4): the
+   * migration marker is set in localStorage. A device that migrated
+   * and then reads its identity key as absent from every source has
+   * a damaged/unreadable identity — it must not mint a fresh DID.
+   */
+  identityWasPreviouslySecure(): boolean
 }
 
 /** In-memory KeyValueStore with removeItem (tests + localStorage fallback). */
@@ -257,6 +296,29 @@ export function createSecretStore(
     }
   }
 
+  /** Mark a localStorage copy of a secret as possibly-newer (M-NEW-4 / N-B). */
+  function markPendingWrite(key: string): void {
+    safeLocalSet(degradedWriteMarkerKey(key), new Date().toISOString())
+  }
+
+  /** Clear a secret's pending-write marker (its localStorage copy is gone or confirmed). */
+  function clearPendingWriteMarker(key: string): void {
+    safeLocalRemove(degradedWriteMarkerKey(key))
+  }
+
+  /** Whether a secret's localStorage copy carries a pending-write marker. */
+  function hasPendingWriteMarker(key: string): boolean {
+    return safeLocalGet(degradedWriteMarkerKey(key)) !== null
+  }
+
+  /** Remove a secret's localStorage copy AND its marker; true when a copy was removed. */
+  function clearLegacy(key: string): boolean {
+    const had = safeLocalGet(key) !== null
+    if (had) safeLocalRemove(key)
+    clearPendingWriteMarker(key)
+    return had
+  }
+
   const kv: SecretKeyValueStore = {
     getItem(key: string): string | null {
       if (!isSecretKey(key)) return safeLocalGet(key)
@@ -271,19 +333,42 @@ export function createSecretStore(
         return
       }
       mirror.set(key, value)
+      // N-B / M-NEW-4: write-through to localStorage with a
+      // pending-write marker, synchronously, before the async Keystore
+      // write. A failed Keystore write (or a kill before the queue
+      // drains) leaves the value durable in localStorage instead of
+      // only in the mirror — the next launch's migration moves it into
+      // the Keystore, and the marker tells migration the localStorage
+      // copy may be newer than the Keystore value. The copy is cleared
+      // once the Keystore write confirms, and only when localStorage
+      // still holds this same value — a superseding write must never
+      // be cleared by an older queued op.
+      safeLocalSet(key, value)
+      markPendingWrite(key)
       if (availability === false) {
-        // Degraded mode: keep today's durability — the value lives in
-        // localStorage until a launch with a working Keystore migrates it.
-        safeLocalSet(key, value)
+        // Degraded mode: the value lives in localStorage until a
+        // launch with a working Keystore migrates it (marker above).
         return
       }
+      const confirmWriteThrough = () => {
+        if (safeLocalGet(key) === value) {
+          safeLocalRemove(key)
+          clearPendingWriteMarker(key)
+        }
+      }
       if (availability === true) {
-        enqueue(() => backend.set(key, value))
+        enqueue(async () => {
+          await backend.set(key, value)
+          confirmWriteThrough()
+        })
         return
       }
       enqueue(async () => {
-        if (await ensureAvailable()) await backend.set(key, value)
-        else safeLocalSet(key, value)
+        if (await ensureAvailable()) {
+          await backend.set(key, value)
+          confirmWriteThrough()
+        }
+        // Else: degraded — the localStorage copy + marker above stand.
       })
     },
     removeItem(key: string): void {
@@ -297,7 +382,9 @@ export function createSecretStore(
       // written before migration). Otherwise the localStorage fallback
       // in getItem would resurrect the "removed" value on the next read
       // — which is exactly what discarding a corrupt store must not do.
+      // The pending-write marker goes with the copy it describes.
       safeLocalRemove(key)
+      clearPendingWriteMarker(key)
       if (availability === false) {
         return
       }
@@ -321,12 +408,16 @@ export function createSecretStore(
       if (legacy !== null) mirror.set(key, legacy)
       return { outcome: 'degraded', legacyCleared: false }
     }
-    // Keystore-authoritative: a value there wins over any localStorage
-    // copy, which can only be stale (a write that landed in the
-    // Keystore before a kill skipped the clear, or a previous
-    // migration's leftover). A read failure is 'failed', never
-    // mistaken for 'absent' — a decrypt failure must not clear the
-    // legacy copy or claim the key is gone.
+    // Keystore-authoritative, with one exception (M-NEW-4): a
+    // localStorage copy carrying a pending-write marker may be NEWER
+    // than the Keystore value — it was written while the Keystore was
+    // unavailable (degraded mode) or while a Keystore write was still
+    // unconfirmed (N-B write-through). A stale `L` can no longer be
+    // assumed from its mere presence: only an UNMARKED localStorage
+    // copy is necessarily stale (a write that landed in the Keystore
+    // before a kill skipped the clear). A read failure is 'failed',
+    // never mistaken for 'absent' — a decrypt failure must not clear
+    // the legacy copy or claim the key is gone.
     let stored: string | null
     try {
       stored = await backend.get(key)
@@ -334,6 +425,7 @@ export function createSecretStore(
       return { outcome: 'failed', legacyCleared: false }
     }
     const legacy = safeLocalGet(key)
+    const marked = hasPendingWriteMarker(key)
     if (mirror.has(key)) {
       // A write landed before init finished; the mirror is newest.
       const value = mirror.get(key)!
@@ -347,14 +439,38 @@ export function createSecretStore(
       }
       return {
         outcome: 'moved-early-write',
-        legacyCleared: legacy !== null ? safeLocalRemove(key) : false,
+        legacyCleared: legacy !== null ? clearLegacy(key) : false,
       }
     }
     if (stored !== null) {
+      if (marked && legacy !== null && legacy !== stored) {
+        // M-NEW-4: the marked localStorage copy is newer than the
+        // Keystore value (degraded-mode write, or a write-through copy
+        // whose Keystore write never confirmed). Prefer it: move it
+        // into the Keystore, verified by read-back, and only then
+        // clear the localStorage copy. Taking the Keystore value here
+        // would silently undo the newer write (e.g. a vault rotation
+        // performed while degraded).
+        try {
+          await backend.set(key, legacy)
+          if ((await backend.get(key)) !== legacy) {
+            return { outcome: 'failed', legacyCleared: false }
+          }
+        } catch {
+          return { outcome: 'failed', legacyCleared: false }
+        }
+        mirror.set(key, legacy)
+        safeLocalRemove(key)
+        clearPendingWriteMarker(key)
+        return { outcome: 'moved-degraded', legacyCleared: true }
+      }
       mirror.set(key, stored)
+      // A stale marker without a localStorage copy is dropped too.
+      const cleared = legacy !== null ? clearLegacy(key) : false
+      if (!cleared) clearPendingWriteMarker(key)
       return {
         outcome: 'already-secure',
-        legacyCleared: legacy !== null ? safeLocalRemove(key) : false,
+        legacyCleared: cleared,
       }
     }
     if (legacy !== null) {
@@ -369,8 +485,11 @@ export function createSecretStore(
       }
       mirror.set(key, legacy)
       safeLocalRemove(key)
+      clearPendingWriteMarker(key)
       return { outcome: 'moved', legacyCleared: true }
     }
+    // Nothing anywhere. Drop a stale marker, if one lingers without a value.
+    clearPendingWriteMarker(key)
     return { outcome: 'absent', legacyCleared: false }
   }
 
@@ -445,6 +564,10 @@ export function createSecretStore(
     }
   }
 
+  function identityWasPreviouslySecure(): boolean {
+    return safeLocalGet(MIGRATION_MARKER_KEY) === '1'
+  }
+
   // Best-effort flush when the page hides (app backgrounded / closed):
   // a kill in the milliseconds between a secret write and its Keystore
   // flush would otherwise lose that single write. Registered once per
@@ -467,6 +590,7 @@ export function createSecretStore(
     secretsStatus,
     isSecureStoreAvailable: ensureAvailable,
     readSecureStoreRaw,
+    identityWasPreviouslySecure,
   }
 }
 
@@ -523,6 +647,11 @@ export function isSecureStoreAvailable(): Promise<boolean> {
 /** Raw Keystore read (bypasses the mirror). Null when unavailable/absent. */
 export function readSecureStoreRaw(key: string): Promise<string | null> {
   return current.readSecureStoreRaw(key)
+}
+
+/** Whether a full migration ran on this device before (H4 — see the handle). */
+export function identityWasPreviouslySecure(): boolean {
+  return current.identityWasPreviouslySecure()
 }
 
 /**

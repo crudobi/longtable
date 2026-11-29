@@ -339,31 +339,39 @@ export interface PendingRevocation {
 
 export const PENDING_REVOCATIONS_KEY = 'longtable:pending-revocations:v1'
 
+/**
+ * Load the pending revocations (rel NEW-M4 / H9). Absent reads as
+ * empty; corrupt JSON — or a top-level value that is not an array —
+ * is quarantined (bytes preserved, see src/store/corrupt.ts) and
+ * reads as empty. Entries that fail the shape check are dropped
+ * individually: one bad record never strands the other interrupted
+ * unfriends.
+ */
 export function loadPendingRevocations(
   kv: KeyValueStore = secretKv,
 ): PendingRevocation[] {
-  try {
-    const raw = kv.getItem(PENDING_REVOCATIONS_KEY)
-    if (!raw) return []
-    const arr: unknown = JSON.parse(raw)
-    if (!Array.isArray(arr)) return []
-    return (arr as PendingRevocation[]).filter(
-      (p): p is PendingRevocation =>
-        typeof p === 'object' &&
-        p !== null &&
-        typeof (p as PendingRevocation).friendDid === 'string' &&
-        typeof (p as PendingRevocation).friend === 'object' &&
-        Array.isArray((p as PendingRevocation).recipeIds),
-    )
-  } catch {
+  const read = readStoredJson(kv, PENDING_REVOCATIONS_KEY)
+  if (read.status === 'absent') return []
+  if (read.status === 'corrupt') return []
+  if (!Array.isArray(read.value)) {
+    noteCorruptStore(kv, PENDING_REVOCATIONS_KEY, read.raw, 'not a JSON array')
     return []
   }
+  return (read.value as unknown[]).filter(
+    (p): p is PendingRevocation =>
+      typeof p === 'object' &&
+      p !== null &&
+      typeof (p as PendingRevocation).friendDid === 'string' &&
+      typeof (p as PendingRevocation).friend === 'object' &&
+      Array.isArray((p as PendingRevocation).recipeIds),
+  )
 }
 
 export function savePendingRevocations(
   kv: KeyValueStore,
   pendings: PendingRevocation[],
 ): void {
+  assertStoreWritable(PENDING_REVOCATIONS_KEY)
   kv.setItem(PENDING_REVOCATIONS_KEY, JSON.stringify(pendings))
 }
 

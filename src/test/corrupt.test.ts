@@ -23,11 +23,15 @@ import {
 import { u8ToBase64 } from '../identity/codec'
 import {
   FRIENDS_KEY,
+  USED_INVITES_KEY,
   listFriends,
+  loadUsedInvites,
+  markInviteUsed,
   pairIdFor,
   removeFriend,
   saveFriend,
   saveFriendsList,
+  saveUsedInvites,
   type FriendRecord,
 } from '../friends/friends'
 import {
@@ -37,11 +41,21 @@ import {
   saveVault,
 } from '../friends/shelf'
 import {
+  PENDING_REVOCATIONS_KEY,
   RECEIVED_KEY,
   importReceivedShares,
+  loadPendingRevocations,
   loadReceivedMap,
+  savePendingRevocations,
   saveReceivedMap,
+  type PendingRevocation,
 } from '../friends/service'
+import {
+  PROVENANCE_KEY,
+  loadProvenance,
+  recordReceivedProvenance,
+  saveProvenance,
+} from '../friends/provenance'
 import {
   SHARES_KEY,
   getShare,
@@ -568,5 +582,112 @@ describe('H8+H9 — backup restore heals', () => {
     // empty friend list and delete the friends on restore.
     kv.setItem(FRIENDS_KEY, '{not json')
     await expect(collectBackup(repo, kv, me)).rejects.toThrow(BackupError)
+  })
+})
+
+describe('H9 — rel NEW-M4 stores (used invites, pending revocations, provenance)', () => {
+  it('corrupt used-invites read empty, quarantine, and no save overwrites them', async () => {
+    const kv = memKv({ [USED_INVITES_KEY]: '{not json' })
+    expect(loadUsedInvites(kv)).toEqual([])
+    expect(isStoreCorrupt(USED_INVITES_KEY)).toBe(true)
+    expect(() =>
+      saveUsedInvites(
+        [{ pairId: 'p', room: 'r', peerDid: 'd', usedAt: '2026-01-01T00:00:00.000Z' }],
+        kv,
+      ),
+    ).toThrow(CorruptStoreError)
+    expect(() => markInviteUsed('p', 'r', 'd', kv)).toThrow(CorruptStoreError)
+    expect(kv.map.get(USED_INVITES_KEY)).toBe('{not json')
+    expect(kv.map.get(quarantineKeyFor(USED_INVITES_KEY, '{not json'))).toBe('{not json')
+  })
+
+  it('used-invites: a non-array top level is corrupt; one bad entry drops alone', () => {
+    const kv = memKv({ [USED_INVITES_KEY]: JSON.stringify({ nope: true }) })
+    expect(loadUsedInvites(kv)).toEqual([])
+    expect(isStoreCorrupt(USED_INVITES_KEY)).toBe(true)
+    const good = { pairId: 'p', room: 'r', peerDid: 'd', usedAt: '2026-01-01T00:00:00.000Z' }
+    const kv2 = memKv({
+      [USED_INVITES_KEY]: JSON.stringify([good, { pairId: 42 }, null]),
+    })
+    expect(loadUsedInvites(kv2)).toEqual([good])
+    expect(isStoreCorrupt(USED_INVITES_KEY)).toBe(false)
+  })
+
+  it('corrupt pending revocations read empty, quarantine, and no save overwrites them', async () => {
+    const kv = memKv({ [PENDING_REVOCATIONS_KEY]: '{not json' })
+    expect(loadPendingRevocations(kv)).toEqual([])
+    expect(isStoreCorrupt(PENDING_REVOCATIONS_KEY)).toBe(true)
+    const friend = await sampleFriend()
+    const pending: PendingRevocation = {
+      friendDid: friend.did,
+      friend,
+      recipeIds: ['r1'],
+      completedRecipeIds: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastAttemptAt: '2026-01-01T00:00:00.000Z',
+      failures: {},
+    }
+    expect(() => savePendingRevocations(kv, [pending])).toThrow(CorruptStoreError)
+    expect(kv.map.get(PENDING_REVOCATIONS_KEY)).toBe('{not json')
+    expect(
+      kv.map.get(quarantineKeyFor(PENDING_REVOCATIONS_KEY, '{not json')),
+    ).toBe('{not json')
+  })
+
+  it('pending revocations: a non-array top level is corrupt; one bad entry drops alone', async () => {
+    const kv = memKv({ [PENDING_REVOCATIONS_KEY]: JSON.stringify({ nope: true }) })
+    expect(loadPendingRevocations(kv)).toEqual([])
+    expect(isStoreCorrupt(PENDING_REVOCATIONS_KEY)).toBe(true)
+    const friend = await sampleFriend()
+    const good: PendingRevocation = {
+      friendDid: friend.did,
+      friend,
+      recipeIds: ['r1'],
+      completedRecipeIds: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastAttemptAt: '2026-01-01T00:00:00.000Z',
+      failures: {},
+    }
+    const kv2 = memKv({
+      [PENDING_REVOCATIONS_KEY]: JSON.stringify([good, { friendDid: 42 }, null]),
+    })
+    expect(loadPendingRevocations(kv2)).toEqual([good])
+    expect(isStoreCorrupt(PENDING_REVOCATIONS_KEY)).toBe(false)
+  })
+
+  it('corrupt provenance reads empty, quarantines, and no save overwrites it', () => {
+    const kv = memKv({ [PROVENANCE_KEY]: '{not json' })
+    expect(loadProvenance(kv)).toEqual({})
+    expect(isStoreCorrupt(PROVENANCE_KEY)).toBe(true)
+    expect(() =>
+      saveProvenance(kv, {
+        r1: {
+          ownerDid: 'did:key:z123',
+          ownerName: 'Fay',
+          recipeId: 'r1',
+          receivedAt: '2026-01-01T00:00:00.000Z',
+        },
+      }),
+    ).toThrow(CorruptStoreError)
+    expect(() =>
+      recordReceivedProvenance(
+        'r1',
+        {
+          ownerDid: 'did:key:z123',
+          ownerName: 'Fay',
+          recipeId: 'r1',
+          receivedAt: '2026-01-01T00:00:00.000Z',
+        },
+        kv,
+      ),
+    ).toThrow(CorruptStoreError)
+    expect(kv.map.get(PROVENANCE_KEY)).toBe('{not json')
+    expect(kv.map.get(quarantineKeyFor(PROVENANCE_KEY, '{not json'))).toBe('{not json')
+  })
+
+  it('provenance: a non-object top level is corrupt', () => {
+    const kv = memKv({ [PROVENANCE_KEY]: JSON.stringify([1, 2]) })
+    expect(loadProvenance(kv)).toEqual({})
+    expect(isStoreCorrupt(PROVENANCE_KEY)).toBe(true)
   })
 })

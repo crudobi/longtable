@@ -27,6 +27,7 @@ import {
   PublicCopyLiveError,
   TOMBSTONE_NOTICE,
   VisibilitySessionError,
+  WrongAccountError,
 } from './recipeFlows'
 import type { SharePayload } from './p2p/share'
 import {
@@ -35,16 +36,23 @@ import {
   getOrCreateIdentity,
   type Identity,
 } from './identity/identity'
-import { disconnectAllFriendChannels, listFriends, onChannelUpdate, rejoinFriendChannels } from './friends/friends'
+import {
+  disconnectAllFriendChannels,
+  listFriends,
+  loadUsedInvites,
+  onChannelUpdate,
+  rejoinFriendChannels,
+} from './friends/friends'
 import {
   importReceivedShares,
   installFriendsDebugHooks,
+  loadPendingRevocations,
   loadReceivedMap,
   republishIfShared,
   sweepFriendsOnlyShares,
 } from './friends/service'
 import { loadVault } from './friends/shelf'
-import { recordReceivedProvenance } from './friends/provenance'
+import { recordReceivedProvenance, loadProvenance } from './friends/provenance'
 import type { ImportProvenance } from './importers/contract'
 import { listHubs } from './hubs/hubs'
 import { loadLocalApiSettings } from './localapi/settings'
@@ -82,7 +90,13 @@ import {
   loadSession,
   saveSession,
 } from './public/atproto'
-import { getPublication, loadPublications, publishRecipe, unpublishRecipe } from './public/publish'
+import {
+  getPublication,
+  loadPublications,
+  publishRecipe,
+  sweepOrphanedPublications,
+  unpublishRecipe,
+} from './public/publish'
 import { searchAppView } from './public/discover'
 import type { Recipe, RecipeInput, RecipeSummary, SourceTimestamps, VisibilityTier } from './types'
 
@@ -121,6 +135,11 @@ export default function App() {
   // L-N3: IndexedDB persistence failed — recipes work in memory only
   // this session and will not survive a reload. Shown as a banner.
   const [persistenceDegraded, setPersistenceDegraded] = useState(false)
+  // L-NEW-5: the Keystore never became available, so secrets sit in
+  // plaintext localStorage. Shown as a persistent banner (dismissed
+  // for this session only; it returns next launch while the condition
+  // holds) with the Backup panel as the mitigation.
+  const [secretsDegraded, setSecretsDegraded] = useState(false)
   const [friendsOpen, setFriendsOpen] = useState(false)
   const [friendShareId, setFriendShareId] = useState<string | null>(null)
   const [publishSettingsOpen, setPublishSettingsOpen] = useState(false)
@@ -179,6 +198,22 @@ export default function App() {
             '[longtable] keystore unavailable — secrets stay in localStorage',
             report.perKey,
           )
+        }
+        // H4 / N-B: a per-key migration failure is not console-only —
+        // the startup banner says so. A Keystore that never becomes
+        // available is a standing condition, not a one-time failure:
+        // the persistent degraded banner names it (plaintext
+        // localStorage) until the user dismisses it this session. A
+        // persist failure after a successful migration surfaces the
+        // same way, via secretsStatus().
+        if (Object.values(report.perKey).some((r) => r.outcome === 'failed')) {
+          addNotice('secrets-migration')
+        }
+        if (!report.secureAvailable) {
+          setSecretsDegraded(true)
+        } else {
+          const status = await secretsStatus()
+          if (status.lastPersistError) addNotice('secrets-migration')
         }
       } catch (e) {
         console.warn('secret migration failed', e)
@@ -248,7 +283,10 @@ export default function App() {
       // nothing else reads at startup (key vault, publications, API
       // settings) still surfaces in the banner instead of waiting for
       // the first write to it. The loads are cheap sync reads; a
-      // damaged store reads as its safe empty view.
+      // damaged store reads as its safe empty view. Eleven stores:
+      // the original eight plus the three rel NEW-M4 stores (used
+      // invites, pending revocations, provenance) — corruption in
+      // those three used to be swallowed and then overwritten.
       if (!damaged) {
         listFriends()
         loadVault()
@@ -258,10 +296,30 @@ export default function App() {
         listHubs()
         loadPublications()
         loadLocalApiSettings()
+        loadUsedInvites()
+        loadPendingRevocations()
+        loadProvenance()
         setCorruptStores(listCorruptStores())
       }
       await refresh()
       if (isPersistenceDegraded()) setPersistenceDegraded(true)
+      // Rel NEW-M9: retry unpublishes for publications whose local
+      // recipe is gone (a failed unpublish + local delete leaves the
+      // PDS record live). Fire-and-forget: a slow or unreachable PDS
+      // must never delay startup, and the sweep never throws —
+      // still-live orphans surface in the startup banner instead.
+      if (!damaged) {
+        void (async () => {
+          try {
+            const index = await getOrCreateIndex(getRepo())
+            const localIds = new Set((await listRecipes(index)).map((s) => s.id))
+            const sweep = await sweepOrphanedPublications(loadSession(), localIds)
+            if (sweep.stillLive.length > 0) addNotice('orphaned-publications')
+          } catch (e) {
+            console.warn('orphaned publications sweep failed', e)
+          }
+        })()
+      }
     })()
       .catch((e) => setError(friendlyError(e)))
       .finally(() => setReady(true))
@@ -436,10 +494,11 @@ export default function App() {
       try {
         await performDelete(id)
       } catch (e) {
-        if (e instanceof PublicCopyLiveError) {
+        if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
           // H5: the delete was refused before anything changed — the
           // public copy is still listed. Say so and stay on the
           // recipe; do not navigate away as if it were deleted.
+          // M-NEW-5: the wrong-account refusal says so the same way.
           setError(e.message)
           return
         }
@@ -504,10 +563,12 @@ export default function App() {
         }
         if (tier === 'friends-only') setFriendShareId(id)
       } catch (e) {
-        if (e instanceof PublicCopyLiveError) {
+        if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
           // H5: the flip was refused — the tier stays public and the
           // public copy is still listed. Name it, and open Publishing
-          // so the user can sign in and retry.
+          // so the user can sign in and retry. M-NEW-5: the
+          // wrong-account refusal opens Publishing the same way, so
+          // the user can sign in as the publishing account.
           setError(e.message)
           setPublishSettingsOpen(true)
           return
@@ -616,7 +677,7 @@ export default function App() {
           try {
             return await performDeleteRef.current(id)
           } catch (e) {
-            if (e instanceof PublicCopyLiveError) {
+            if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
               throw new LocalApiError(422, e.message)
             }
             throw e
@@ -626,7 +687,7 @@ export default function App() {
           try {
             return await applyVisibilityRef.current(id, recipe, tier)
           } catch (e) {
-            if (e instanceof PublicCopyLiveError) {
+            if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
               throw new LocalApiError(422, e.message)
             }
             if (e instanceof VisibilitySessionError) {
@@ -844,15 +905,25 @@ export default function App() {
             and to your published recipes, and the old connections could
             not be recovered.
           </p>
-          <p>
-            The damaged key was preserved, not deleted (
-            <code>{identityDamaged.quarantineKey}</code>).
-          </p>
+          {identityDamaged.quarantineKey && (
+            <p>
+              The damaged key was preserved, not deleted (
+              <code>{identityDamaged.quarantineKey}</code>).
+            </p>
+          )}
           <p>
             <strong>Restore from an encrypted backup</strong> to recover
             your identity, friends, and shares. If you have no backup
             file, the previous identity — and the friend connections
             tied to it — cannot be recovered.
+          </p>
+          <p>
+            If you have no backup, the only way forward is outside the
+            app: clear this app's data in Android Settings, or uninstall
+            and reinstall the app. That gives this device a fresh
+            identity — your old friends will see a stranger, and old
+            shared recipes can no longer be opened. Only do this when
+            you accept losing the old identity for good.
           </p>
           <div className="modal-actions">
             <button
@@ -892,6 +963,31 @@ export default function App() {
               className="ghost"
               data-testid="dismiss-startup-notices"
               onClick={() => setStartupNotices([])}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+      {secretsDegraded && (
+        <div className="status error" data-testid="secrets-degraded-banner">
+          <strong>Your secrets are stored as plain text on this device.</strong>{' '}
+          Your device's secure storage isn't available, so your identity key,
+          vault, and pair secrets sit in plain storage instead of the Android
+          Keystore. Make an encrypted backup now, so a lost phone doesn't lose
+          them for good.
+          <div className="modal-actions">
+            <button
+              className="primary"
+              data-testid="secrets-degraded-backup"
+              onClick={() => setBackupOpen(true)}
+            >
+              Open backup &amp; restore
+            </button>
+            <button
+              className="ghost"
+              data-testid="dismiss-secrets-degraded"
+              onClick={() => setSecretsDegraded(false)}
             >
               Dismiss
             </button>

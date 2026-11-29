@@ -93,6 +93,12 @@ export function corruptStoreLabel(key: string): string {
       return 'hub registry'
     case 'longtable:publications:v1':
       return 'publications list'
+    case 'longtable:used-invites:v1':
+      return 'used-invite list'
+    case 'longtable:pending-revocations:v1':
+      return 'pending unfriend list'
+    case 'longtable:received-provenance:v1':
+      return 'received-recipe provenance'
     case 'longtable:localapi':
       return 'local API settings'
     default:

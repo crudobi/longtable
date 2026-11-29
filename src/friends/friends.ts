@@ -163,20 +163,34 @@ export interface UsedInvite {
 
 export const USED_INVITES_KEY = 'longtable:used-invites:v1'
 
+/**
+ * Load the used-invite list (rel NEW-M4 / H9). Absent reads as empty;
+ * corrupt JSON — or a top-level value that is not an array — is
+ * quarantined (bytes preserved, see src/store/corrupt.ts) and reads as
+ * empty. Entries that fail the shape check are dropped individually:
+ * one bad record never wipes the single-use enforcement for the rest.
+ */
 export function loadUsedInvites(
   kv: KeyValueStore = secretKv,
 ): UsedInvite[] {
-  try {
-    const raw = kv.getItem(USED_INVITES_KEY)
-    if (!raw) return []
-    const arr: unknown = JSON.parse(raw)
-    return Array.isArray(arr) ? (arr as UsedInvite[]) : []
-  } catch {
+  const read = readStoredJson(kv, USED_INVITES_KEY)
+  if (read.status === 'absent') return []
+  if (read.status === 'corrupt') return []
+  if (!Array.isArray(read.value)) {
+    noteCorruptStore(kv, USED_INVITES_KEY, read.raw, 'not a JSON array')
     return []
   }
+  return (read.value as unknown[]).filter(
+    (u): u is UsedInvite =>
+      typeof u === 'object' &&
+      u !== null &&
+      typeof (u as UsedInvite).pairId === 'string' &&
+      typeof (u as UsedInvite).room === 'string',
+  )
 }
 
 export function saveUsedInvites(invites: UsedInvite[], kv: KeyValueStore): void {
+  assertStoreWritable(USED_INVITES_KEY)
   kv.setItem(USED_INVITES_KEY, JSON.stringify(invites))
 }
 

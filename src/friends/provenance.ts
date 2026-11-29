@@ -17,6 +17,11 @@
  * own recipe; a recipient who wants it public asks the owner.
  */
 import { secretKv } from '../secrets/secretStore'
+import {
+  assertStoreWritable,
+  noteCorruptStore,
+  readStoredJson,
+} from '../store/corrupt'
 import type { KeyValueStore } from '../identity/identity'
 
 export const PROVENANCE_KEY = 'longtable:received-provenance:v1'
@@ -32,25 +37,31 @@ export interface ReceivedProvenance {
   receivedAt: string
 }
 
+/**
+ * Load the received-provenance map (rel NEW-M4 / H9). Absent reads as
+ * empty; corrupt JSON — or a top-level value that is not an object —
+ * is quarantined (bytes preserved, see src/store/corrupt.ts) and reads
+ * as empty. Corrupt provenance bytes silently dropping H4 — and then
+ * being overwritten by the next save — is exactly what this closes.
+ */
 export function loadProvenance(
   kv: KeyValueStore = secretKv,
 ): Record<string, ReceivedProvenance> {
-  try {
-    const raw = kv.getItem(PROVENANCE_KEY)
-    if (!raw) return {}
-    const obj: unknown = JSON.parse(raw)
-    return typeof obj === 'object' && obj !== null
-      ? (obj as Record<string, ReceivedProvenance>)
-      : {}
-  } catch {
+  const read = readStoredJson(kv, PROVENANCE_KEY)
+  if (read.status === 'absent') return {}
+  if (read.status === 'corrupt') return {}
+  if (typeof read.value !== 'object' || read.value === null || Array.isArray(read.value)) {
+    noteCorruptStore(kv, PROVENANCE_KEY, read.raw, 'not a JSON object')
     return {}
   }
+  return read.value as Record<string, ReceivedProvenance>
 }
 
 export function saveProvenance(
   kv: KeyValueStore,
   provenance: Record<string, ReceivedProvenance>,
 ): void {
+  assertStoreWritable(PROVENANCE_KEY)
   kv.setItem(PROVENANCE_KEY, JSON.stringify(provenance))
 }
 
