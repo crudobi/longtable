@@ -240,6 +240,33 @@ do_scanner_fresh() {
   done
   ci_say "scanner-fresh: pinned scanner matches $WT/ci"
 }
+# Fleet-freshness gate (Wave 8 Batch 5): the fleet's hub server files
+# are installed by hand (reinstall-hubs-*.sh), NOT by fleet-provision —
+# so a commit that changes a server file would otherwise run its
+# proofs against the previous install. Compare the 4 server files in
+# each hub dir against the worktree byte for byte; any difference
+# fails the run BEFORE the proofs. After a commit touching these
+# files, the next timer run FAILS until the fleet is reinstalled from
+# the new main — that is the gate working, not a false alarm.
+#   hub/hub.mjs          -> <hub>/hub.mjs (packed hub.mjs at hub root)
+#   hub/web-server.mjs   -> <hub>/web-server.mjs (hub root)
+#   signaling/server.mjs -> <hub>/signaling/server.mjs
+#   appview/ingest.mjs   -> <hub>/appview/ingest.mjs
+do_fleet_freshness() {
+  local hub pair repo deployed
+  for hub in hub-a hub-b; do
+    for pair in "hub/hub.mjs:hub.mjs" "hub/web-server.mjs:web-server.mjs" "signaling/server.mjs:signaling/server.mjs" "appview/ingest.mjs:appview/ingest.mjs"; do
+      repo="${pair%%:*}"; deployed="${pair##*:}"
+      [ -f "$WT/$repo" ] || { ci_say "fleet-freshness: $WT/$repo missing"; return 1; }
+      [ -f "$ROOT/hubs/$hub/$deployed" ] || { ci_say "fleet-freshness: $ROOT/hubs/$hub/$deployed missing — reinstall the fleet"; return 1; }
+      cmp -s "$ROOT/hubs/$hub/$deployed" "$WT/$repo" || {
+        ci_say "fleet-freshness: $hub/$deployed lags the worktree ($repo differs) — reinstall the fleet from the new main, then re-run"
+        return 1
+      }
+    done
+  done
+  ci_say "fleet-freshness: hub-a + hub-b server files match $WT"
+}
 do_secret_scan() {
   pinned_scanner_check || return 1
   "$PINNED_SCANNER_DIR/privacy-scan.sh" --secrets "$STATE/privacy-secrets" "$WT" || return 1
@@ -1122,6 +1149,7 @@ run_one() {
     ci_say "run $run_id commit $TARGET_HASH (full log: $log)"
     ci_stage checkout        do_checkout  &&
     ci_stage scanner-fresh   do_scanner_fresh &&
+    ci_stage fleet-freshness do_fleet_freshness &&
     ci_stage secret-scan     do_secret_scan &&
     ci_stage legacy-hub-digests do_legacy_digests &&
     ci_stage version-guard   do_version_guard &&
