@@ -478,26 +478,124 @@ function snapshotHubLogs(label) {
   }
 }
 
+// Wave 8 proof hardening (diagnostic F1 — guest never starts
+// pairing, ported from proof-friends.mjs 41253e5): the join-confirm
+// coordinate click is intermittently swallowed in this emulator
+// environment, and the 90s guest poll cannot distinguish "pairing in
+// progress" from "join never started" until the budget is burned.
+// join() flips the button to "Pairing..." synchronously when it runs,
+// so that label (or an already-present friend-item, for a fast join)
+// is the start signal.
+async function joinState(driver) {
+  try {
+    const raw = await evalJs(driver, `(() => {
+      const txt = (sel) => document.querySelector(sel)?.textContent ?? ''
+      return JSON.stringify({
+        pairing: txt('[data-testid="friend-join-confirm"]').includes('Pairing'),
+        friends: document.querySelectorAll('[data-testid="friend-item"]').length,
+        error: txt('[data-testid="friend-error"]'),
+        codeLen: (document.querySelector('[data-testid="friend-join-code"]')?.value ?? '').length,
+      })
+    })()`)
+    return JSON.parse(String(raw))
+  } catch {
+    return null
+  }
+}
+
+async function ensurePairingStarted(driver) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const start = Date.now()
+    while (Date.now() - start < 8000) {
+      const st = await joinState(driver)
+      if (st && (st.pairing || st.friends >= 1)) return true
+      // Join ran and failed fast (error shown, button idle again):
+      // retrying the same code cannot help; leave it to the 90s poll.
+      if (st && st.error) {
+        console.log('pairing: join failed fast — panel error: ' + st.error)
+        return false
+      }
+      await sleep(500)
+    }
+    if (attempt === 0) {
+      const st = await joinState(driver)
+      // Re-click ONLY when nothing happened at all: idle button, no
+      // error, code still pasted. A disabled button ignores a
+      // programmatic click, so a late busy flip is harmless — but a
+      // concurrent second join() on a valid invite is not, hence the
+      // explicit idle check here.
+      if (st && !st.pairing && !st.error && st.codeLen > 0) {
+        console.log('pairing: join click did not start pairing within 8s — retrying with a DOM click')
+        await evalJs(driver, `document.querySelector('[data-testid="friend-join-confirm"]')?.click()`)
+      } else {
+        console.log('pairing: join state unclear after 8s — entering the 90s poll anyway')
+        return false
+      }
+    }
+  }
+  console.log('pairing: join still not started after retry — entering the 90s poll anyway')
+  return false
+}
+
+// Wave 8 proof hardening: on guest timeout, capture what the guest
+// can see so the next failure is attributable without a manual run —
+// panel error/status, join button state, whether the y-webrtc chunk
+// ever loaded (JS asset basenames + any webrtc/yjs match), and the
+// signaling server's live connection count via /health (hub A's
+// host-side signaling port; curl -k, the same probe the diagnostic
+// used). Best-effort only: every probe is guarded, nothing here can
+// fail the proof.
+async function captureJoinDiagnostics(driver) {
+  let guest
+  try {
+    guest = await evalJs(driver, `(() => {
+      const txt = (sel) => document.querySelector(sel)?.textContent ?? ''
+      const resources = performance.getEntriesByType('resource').map((e) => e.name)
+      return JSON.stringify({
+        error: txt('[data-testid="friend-error"]'),
+        status: txt('[data-testid="friend-status"]'),
+        joinButton: txt('[data-testid="friend-join-confirm"]'),
+        joinCodeLen: (document.querySelector('[data-testid="friend-join-code"]')?.value ?? '').length,
+        friendItems: document.querySelectorAll('[data-testid="friend-item"]').length,
+        webrtcChunks: resources.filter((n) => /webrtc|yjs/i.test(n)),
+        jsAssets: resources.filter((n) => n.endsWith('.js')).map((n) => n.split('/').pop()),
+        resourceCount: resources.length,
+      })
+    })()`)
+  } catch (e) {
+    guest = JSON.stringify({ guestProbeFailed: String(e.message ?? e) })
+  }
+  let signaling
+  try {
+    signaling = execFileSync('curl', ['-sk', '--max-time', '5', 'https://127.0.0.1:4444/health'], { encoding: 'utf8' }).trim()
+  } catch {
+    signaling = 'curl-failed'
+  }
+  console.log('pairing: guest join timed out — guest=' + guest + ' signaling=' + signaling)
+}
+
 async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
   const t0 = Date.now()
   await setCodeValue(driver, '[data-testid="friend-join-code"]', code)
   const hasFriend = async () =>
     (await driver.$$('[data-testid="friend-item"]')).length >= 1 ? true : null
   await (await driver.$('[data-testid="friend-join-confirm"]')).click().catch(() => {})
-  // Poll WITHOUT re-clicking: on a loaded fleet the pairing handshake
-  // (signaling rendezvous + TURN relay + hello) can take ~45s, and
-  // re-clicking join-confirm at 20s restarted the guest join
-  // mid-handshake — the restarted attempt then overran the pairing
-  // window and failed deterministically (observed 2026-10-15 with the
-  // box under cross-workstream build load; a single-click run of this
-  // same proof passed 17/17). Do NOT re-click here: each side runs
-  // its own 90s runPairing clock (src/friends/friends.ts), and once
-  // the inviter's 90s expires it destroys its provider and stops
-  // listening — a second guest-side click starts a fresh pairing with
-  // nobody on the other end, so it cannot succeed. A failed join is
+  // Wave 8: verify the click actually started the join (F1 — the
+  // proof-friends hardening from 41253e5, ported here: this proof hit
+  // the same failure signature 4/4 on 6324316 while proof-friends
+  // passed 12.2/12.3s on the same build). The coordinate click is
+  // intermittently swallowed in this emulator environment, and the
+  // 90s poll cannot distinguish "pairing in progress" from "join
+  // never started" until the budget is burned.
+  // ensurePairingStarted re-clicks ONLY when nothing started at all
+  // (idle button, no error, code still pasted) — it never restarts a
+  // mid-handshake join, which is what the old 20s re-click did
+  // (observed 2026-10-15: the restarted attempt overran the pairing
+  // window and failed deterministically). A failed join is still
   // retried by main() with a FRESH invite, which restarts BOTH sides
   // with fresh 90s budgets. (The invite TTL is 24h, not 90s — the
   // 90s figure in the old comment was the runPairing timeout.)
+  await ensurePairingStarted(driver)
   // The keepalive ping runs inside the guest-side poll callback, so it
   // is sequential with the guest driver's commands — no concurrent
   // commands on either session.
@@ -513,7 +611,12 @@ async function joinWith(driver, code, idleDriver = null, idleLabel = '') {
   // 100s — see proof-friends.mjs).
   }, 90000)
   const secs = ((Date.now() - t0) / 1000).toFixed(1)
-  if (!ok) throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
+  if (!ok) {
+    // Wave 8 proof hardening: capture the guest-side state before
+    // throwing, so the next failure is attributable from the log.
+    await captureJoinDiagnostics(driver)
+    throw new Error(`pairing did not complete on the guest side (after ${secs}s)`)
+  }
   console.log(`pairing: guest join completed in ${secs}s`)
 }
 
