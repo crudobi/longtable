@@ -136,7 +136,7 @@ export interface SecretsInitReport {
   secureAvailable: boolean
   initialized: boolean
   perKey: Record<string, SecretMigrationEntry>
-  /** The migration marker was written (every key moved/secure/absent). */
+  /** The migration marker was written (at least one key is secured in the Keystore). */
   migratedMarkerSet: boolean
 }
 
@@ -503,10 +503,23 @@ export function createSecretStore(
       for (const key of SECRET_KEYS) {
         perKey[key] = await migrateOne(key, available)
       }
+      // The migration marker means "at least one secret is secured in
+      // the Keystore". A fresh install has every key 'absent' — nothing
+      // was secured — so setting the marker there made
+      // getOrCreateIdentity() throw IdentityDamagedError on first
+      // launch (Wave 4 CI e2e-gate: the app showed the damaged-identity
+      // screen and no UI element ever rendered).
       let migratedMarkerSet = false
       if (
         available &&
-        Object.values(perKey).every((r) => r.outcome !== 'failed')
+        Object.values(perKey).every((r) => r.outcome !== 'failed') &&
+        Object.values(perKey).some(
+          (r) =>
+            r.outcome === 'moved' ||
+            r.outcome === 'moved-early-write' ||
+            r.outcome === 'moved-degraded' ||
+            r.outcome === 'already-secure',
+        )
       ) {
         try {
           local.setItem(MIGRATION_MARKER_KEY, '1')

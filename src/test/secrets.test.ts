@@ -382,6 +382,25 @@ describe('H4 — post-migration unreadable identity throws instead of minting (r
     const id = await getOrCreateIdentity()
     expect(id.did.startsWith('did:key:z')).toBe(true)
   })
+
+  it('fresh install (every key absent) does not set the migration marker and still mints', async () => {
+    // Regression (Wave 4 CI, e2e-gate): initSecrets() used to set the
+    // migration marker on ANY failure-free run, including a fresh install
+    // where every key is 'absent'. getOrCreateIdentity() then read the
+    // marker as "previously secure" and threw IdentityDamagedError, so
+    // the app showed the damaged-identity screen on first launch and no
+    // UI element ever rendered. The marker now means "at least one secret
+    // is secured in the Keystore".
+    const backend = new FakeBackend()
+    const local = memoryLocalStore()
+    resetSecretStoreForTests(backend, local)
+    const report = await initSecrets()
+    expect(Object.values(report.perKey).every((r) => r.outcome === 'absent')).toBe(true)
+    expect(report.migratedMarkerSet).toBe(false)
+    expect(local.getItem(MIGRATION_MARKER_KEY)).toBeNull()
+    const id = await getOrCreateIdentity()
+    expect(id.did.startsWith('did:key:z')).toBe(true)
+  })
 })
 
 describe('migration prefers a marked newer localStorage copy (M-NEW-4)', () => {
