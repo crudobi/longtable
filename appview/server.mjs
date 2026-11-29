@@ -46,11 +46,30 @@ function parseSearchPage(url) {
   return { limit, offset }
 }
 
+// N-L2: the rate-limiter `windows` Map used to grow without bound —
+// one entry per source IP, never deleted (unbounded under IP rotation,
+// e.g. IPv6 cycling). Prune expired windows once the map gets large;
+// the prune itself is throttled to once per window so a flood of
+// distinct IPs cannot turn every check into a full-map scan. Entries
+// inside their window are never pruned, so live counting is
+// unaffected; the bound is ~one window's worth of distinct IPs.
+export const MAX_RATE_LIMIT_WINDOWS = 1000
 export function createRateLimiter({ windowMs, maxRequests } = DEFAULT_RATE_LIMIT) {
   const windows = new Map() // ip -> { start, count }
+  let lastPruneAt = 0
+  function prune(now = Date.now()) {
+    for (const [ip, w] of windows) {
+      if (now - w.start >= windowMs) windows.delete(ip)
+    }
+    lastPruneAt = now
+    return windows.size
+  }
   return {
     check(ip) {
       const now = Date.now()
+      if (windows.size >= MAX_RATE_LIMIT_WINDOWS && now - lastPruneAt >= windowMs) {
+        prune(now)
+      }
       const w = windows.get(ip)
       if (!w || now - w.start >= windowMs) {
         windows.set(ip, { start: now, count: 1 })
@@ -61,6 +80,10 @@ export function createRateLimiter({ windowMs, maxRequests } = DEFAULT_RATE_LIMIT
       }
       w.count++
       return { allowed: true, retryAfterMs: 0 }
+    },
+    prune,
+    get size() {
+      return windows.size
     },
   }
 }
@@ -81,6 +104,9 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(body),
+    // N-L10: JSON endpoints carry nosniff, like the media + web-server
+    // responses already do.
+    'x-content-type-options': 'nosniff',
     ...CORS_HEADERS,
   })
   res.end(body)
@@ -153,6 +179,8 @@ export function createAppView({
         res.writeHead(429, {
           'content-type': 'application/json',
           'retry-after': String(Math.ceil(limit.retryAfterMs / 1000)),
+          // N-L10 (same class as sendJson): the 429 body is JSON too.
+          'x-content-type-options': 'nosniff',
           ...CORS_HEADERS,
         })
         return res.end(JSON.stringify({ error: 'rate limited' }))
@@ -244,8 +272,16 @@ export function createAppView({
       }
       if (req.method === 'GET' && path.startsWith('/author/')) {
         const did = decodeURIComponent(path.slice('/author/'.length))
-        if (did) return sendJson(res, 200, { did, results: index.byAuthor(did).filter(isVerifiedRow) })
-        return sendJson(res, 404, { error: 'author not found' })
+        if (!did) return sendJson(res, 404, { error: 'author not found' })
+        // N-L3: the verified-only filter runs in SQL (not as a
+        // post-filter after LIMIT 100) so a page never comes back short
+        // because an unverified row sat in it; limit/offset page like
+        // /search (same validation, same defaults).
+        const page = parseSearchPage(url)
+        if (page.error) return sendJson(res, 400, { error: page.error })
+        const results = index.byAuthor(did, { limit: page.limit, offset: page.offset, verifiedOnly: true })
+        const total = index.byAuthorCount(did, { verifiedOnly: true })
+        return sendJson(res, 200, { did, results, total, limit: page.limit, offset: page.offset })
       }
       return sendJson(res, 404, { error: 'not found' })
     } catch (err) {

@@ -470,13 +470,39 @@ export class RecipeIndex {
     return row ? rowToFull(row) : null
   }
 
-  byAuthor(did) {
+  /**
+   * Rows by one author, newest first. `limit` (default 100, clamped to
+   * 100) + `offset` (default 0) page through them — N-L3, same shape as
+   * search(). `verifiedOnly` applies the S2 serving rule in SQL (not
+   * as a post-filter) so LIMIT/OFFSET apply after it; direct index
+   * callers keep the old unfiltered view unless they ask for it, the
+   * same contract as search().
+   */
+  byAuthor(did, { limit = 100, offset = 0, verifiedOnly = false } = {}) {
+    const lim = Math.min(100, Math.max(1, Math.trunc(Number(limit)) || 100))
+    const off = Math.max(0, Math.trunc(Number(offset)) || 0)
     // M12: bounded like /search (LIMIT 100) — the unbounded author
     // listing was one unbounded read per DID.
+    const verifiedSql = verifiedOnly
+      ? 'AND device_did IS NOT NULL AND device_signature IS NOT NULL AND device_key IS NOT NULL'
+      : ''
     return this.db
-      .prepare('SELECT * FROM recipes WHERE did = ? ORDER BY updated_at DESC, name ASC LIMIT 100')
-      .all(did)
+      .prepare(
+        `SELECT * FROM recipes WHERE did = ? ${verifiedSql} ORDER BY updated_at DESC, name ASC LIMIT ? OFFSET ?`,
+      )
+      .all(did, lim, off)
       .map(rowToSummary)
+  }
+
+  /** Total rows for byAuthor (same filters) — N-L3. */
+  byAuthorCount(did, { verifiedOnly = false } = {}) {
+    const verifiedSql = verifiedOnly
+      ? 'AND device_did IS NOT NULL AND device_signature IS NOT NULL AND device_key IS NOT NULL'
+      : ''
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM recipes WHERE did = ? ${verifiedSql}`)
+      .get(did)
+    return Number(row.n)
   }
 
   /**
