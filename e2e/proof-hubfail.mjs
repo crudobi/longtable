@@ -274,13 +274,21 @@ async function addHubViaUi(driver, hub) {
       6000,
       500,
     )
-  await (await driver.$('[data-testid="add-hub"]')).click().catch(() => {})
+  // Wave 7 (Batch D made the modal taller — the invite-link section
+  // sits above the form): a WebDriver coordinate click on the Add
+  // button, at the bottom of the long scrollable modal, now lands on
+  // the backdrop instead and CLOSES the modal without running add(),
+  // leaving the DOM-click fallback with no button to click — 12/12
+  // failures, "hub Hub B was not saved" (proven live: fields fill
+  // fine, the click closes the modal, the registry stays empty).
+  // DOM-click the real button first (the pattern openFriends /
+  // closeFriends already use); the coordinate click stays only as a
+  // fallback while the modal is still open. Values were typed for
+  // real either way.
+  await evalJs(driver, 'document.querySelector(\'[data-testid="add-hub"]\')?.click()')
   let found = await saved()
-  if (!found) {
-    // The Add button sits at the bottom of a long scrollable modal; the
-    // WebDriver click can land without dispatching to React. A DOM click
-    // on the same real button is the fallback (values were typed for real).
-    await evalJs(driver, 'document.querySelector(\'[data-testid="add-hub"]\')?.click()')
+  if (!found && (await driver.$('[data-testid="hubs-modal"]')).isExisting()) {
+    await (await driver.$('[data-testid="add-hub"]')).click().catch(() => {})
     found = await saved()
   }
   if (!found) throw new Error(`hub ${hub.name} was not saved`)
