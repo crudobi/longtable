@@ -245,7 +245,11 @@ ensure_signaling() {
     (cd "$REPO/signaling" && npm ci --no-audit --no-fund) || { say "ERROR: signaling npm ci failed" >&2; return 1; }
   fi
   say "signaling: starting (tmux lt-signaling)"
-  tmux_fresh lt-signaling "node $REPO/signaling/server.mjs"
+  # tmux panes do not inherit LT_ROOT from the spawning shell, and
+  # server.mjs derives its fixture-cert path from LT_ROOT when unset:
+  # from a CI worktree the path-derived fallback points at the ops
+  # dir, so the L15 fail-closed guard refuses to start. Forward it.
+  tmux_fresh lt-signaling "env LT_ROOT=$ROOT node $REPO/signaling/server.mjs"
   local i
   for i in $(seq 1 15); do port_listening 4444 && return 0; sleep 2; done
   say "ERROR: signaling did not start" >&2; return 1
@@ -341,7 +345,9 @@ ensure_testnet() {
   else
     say "tls-pds proxy: starting (tmux lt-tls-pds)"
     tmux kill-session -t lt-tls-pds 2>/dev/null || true
-    tmux new -s lt-tls-pds -d "node $TESTNET_DIR/tls-proxy.mjs 2584 http://localhost:2583"
+    # Same cold-start shape as signaling: tls-proxy.mjs derives its
+    # default cert dir from LT_ROOT, which tmux panes do not inherit.
+    tmux new -s lt-tls-pds -d "env LT_ROOT=$ROOT node $TESTNET_DIR/tls-proxy.mjs 2584 http://localhost:2583"
     wait_https_k https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer 20 \
       || { say "ERROR: tls-pds proxy did not start" >&2; return 1; }
   fi
@@ -398,7 +404,8 @@ ensure_appview() {
   else
     say "tls-appview proxy: starting (tmux lt-tls-appview)"
     tmux kill-session -t lt-tls-appview 2>/dev/null || true
-    tmux new -s lt-tls-appview -d "node $TESTNET_DIR/tls-proxy.mjs 3211 http://localhost:3210"
+    # Same cold-start shape as signaling (see tls-pds above).
+    tmux new -s lt-tls-appview -d "env LT_ROOT=$ROOT node $TESTNET_DIR/tls-proxy.mjs 3211 http://localhost:3210"
     wait_https_k https://127.0.0.1:3211/health 20 || { say "ERROR: tls-appview proxy did not start" >&2; return 1; }
   fi
 }

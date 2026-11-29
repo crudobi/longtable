@@ -16,6 +16,7 @@
  */
 import { remote } from 'webdriverio';
 import { execFileSync } from 'node:child_process';
+import net from 'node:net';
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,7 +34,11 @@ const ADB = LT_ADB;
 const ADB_TIMEOUT_MS = 300_000
 const PKG = 'kitchen.longtable.app';
 const SIGNAL_TMUX = 'lt-signaling';
-const SIGNAL_CMD = 'node ' + path.join(LT_REPO, 'signaling/server.mjs');
+// tmux panes do not inherit LT_ROOT, and server.mjs derives its
+// fixture-cert path from LT_ROOT when unset — from a CI worktree
+// the path-derived fallback is wrong and the L15 guard refuses
+// to start. Forward the value this proof already has in its env.
+const SIGNAL_CMD = 'env LT_ROOT=' + LT_ROOT + ' node ' + path.join(LT_REPO, 'signaling/server.mjs');
 
 const adb = (serial, ...args) =>
   execFileSync(ADB, ['-s', serial, ...args], { stdio: 'pipe', timeout: ADB_TIMEOUT_MS }).toString();
@@ -82,6 +87,27 @@ function signaling(action) {
   } else {
     try { execFileSync('tmux', ['kill-session', '-t', SIGNAL_TMUX], { stdio: 'ignore' }); } catch { /* already dead */ }
     execFileSync('tmux', ['new', '-s', SIGNAL_TMUX, '-d', SIGNAL_CMD], { stdio: 'ignore' });
+  }
+}
+
+// Heal-step guard: a restarted signaling server that died instantly
+// (e.g. the L15 TLS refusal) used to pass as "signaling up" because
+// nothing checked the port — the peers then burned two 3-minute
+// convergence timeouts. Poll :4444 and fail the step if it never
+// listens, instead of claiming success.
+async function waitForSignaling(timeoutMs = 30000) {
+  const t0 = Date.now();
+  for (;;) {
+    const up = await new Promise((resolve) => {
+      const sock = net.connect(4444, '127.0.0.1');
+      sock.on('connect', () => { sock.destroy(); resolve(true); });
+      sock.on('error', () => { sock.destroy(); resolve(false); });
+    });
+    if (up) return;
+    if (Date.now() - t0 > timeoutMs) {
+      throw new Error('signaling did not start: port 4444 not listening after restart');
+    }
+    await new Promise((r) => setTimeout(r, 500));
   }
 }
 
@@ -257,7 +283,7 @@ try {
   // 6. Heal: restart signaling, relaunch apps, wait for sync
   await step('heal partition, wait for sync', async () => {
     signaling('start');
-    await new Promise((r) => setTimeout(r, 3000));
+    await waitForSignaling();
     await driverA.deleteSession().catch(() => undefined);
     await driverB.deleteSession().catch(() => undefined);
     forceStop(A); forceStop(B);
