@@ -178,6 +178,23 @@ take_lock() {
 # ensure_turn burned its full wait loop (seen 2026-10-13). Plain grep
 # reads to EOF; its exit code is the verdict.
 port_listening() { ss -ltn 2>/dev/null | grep ":$1 " > /dev/null; }
+
+# Orphan guard (5a75d1b shape, generalized to AppView in Wave 8): a
+# previous run's server can outlive its tmux session, leaving its port
+# up with no session to kill. A bare "already up" (or a kill-session
+# that no-ops) would then trust the orphan and skip the restart,
+# leaving stale code serving. After any kill, verify the port actually
+# went down; reclaim it with fuser if not; fail closed if it will not
+# die. A no-op when the port is already down.
+reclaim_orphan_port() { # port
+  local port="$1" j
+  for j in $(seq 1 20); do port_listening "$port" || return 0; sleep 0.5; done
+  say "reclaim: :$port up but its session is gone (orphan) — reclaiming"
+  fuser -k "$port/tcp" 2>/dev/null || true
+  for j in $(seq 1 20); do port_listening "$port" || return 0; sleep 0.5; done
+  say "ERROR: orphan on :$port would not die" >&2
+  return 1
+}
 udp_listening()  { ss -lun 2>/dev/null | grep ":$1 " > /dev/null; }
 
 tmux_fresh() { # session, command-string — kill any stale session first.
@@ -386,12 +403,14 @@ ensure_appview() {
     if [ "$TESTNET_STARTED" = "1" ]; then
       say "appview: testnet was restarted — bouncing appview so ingest reconnects to the fresh PDS"
       tmux kill-session -t lt-appview 2>/dev/null || true
+      reclaim_orphan_port 3210 || return 1
     elif [ "$fingerprint" = "unknown" ]; then
       say "appview: already up (fingerprint unavailable — cannot check for appview/ changes)"
     elif [ -f "$APPVIEW_FINGERPRINT_FILE" ] && [ "$(cat "$APPVIEW_FINGERPRINT_FILE")" != "$fingerprint" ]; then
       say "appview: appview/ changed since last start — bouncing appview + tls-appview proxy so the running code tracks main"
       tmux kill-session -t lt-appview 2>/dev/null || true
       tmux kill-session -t lt-tls-appview 2>/dev/null || true
+      reclaim_orphan_port 3210 || return 1
     else
       say "appview: already up"
     fi
@@ -412,8 +431,14 @@ ensure_appview() {
     fi
   fi
   if curl -skf --max-time 3 https://127.0.0.1:3211/health > /dev/null 2>&1; then
-    say "tls-appview proxy: already up"
-  else
+    if tmux has-session -t lt-tls-appview 2>/dev/null; then
+      say "tls-appview proxy: already up"
+    else
+      say "tls-appview proxy: port up but session gone (orphan) — reclaiming :3211"
+      reclaim_orphan_port 3211 || return 1
+    fi
+  fi
+  if ! curl -skf --max-time 3 https://127.0.0.1:3211/health > /dev/null 2>&1; then
     say "tls-appview proxy: starting (tmux lt-tls-appview)"
     tmux kill-session -t lt-tls-appview 2>/dev/null || true
     # Same cold-start shape as signaling (see tls-pds above).
