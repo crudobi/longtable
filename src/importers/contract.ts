@@ -52,6 +52,19 @@ export interface ImporterInput {
  * into the steps. `imageCids` and `warnings` are import-time only:
  * they never reach the store (see below).
  */
+/**
+ * Provenance for one imported recipe: the copy was received from the
+ * friend named by `ownerDid` (their recipe id when known). Import-time
+ * only, like `imageCids` and `warnings`: `runImporter` validates it
+ * and hands it to the caller, which records it under the new local id
+ * — never stored by validation.
+ */
+export interface ImportProvenance {
+  ownerDid: string
+  ownerName?: string
+  recipeId?: string
+}
+
 export interface ImportedRecipe {
   title: string
   ingredients: string[]
@@ -98,6 +111,20 @@ export interface ImportedRecipe {
    * not a renderable photo.
    */
   imageCids?: string[]
+  /**
+   * Provenance, when the source records that this copy was received
+   * from a friend (a longtable-json export marks received copies with
+   * their owner). Import-time only: see ImportProvenance.
+   */
+  provenance?: ImportProvenance
+  /**
+   * The source's own id for this recipe (a longtable-json export
+   * carries the Yjs doc id). Import-time only: the caller reuses it
+   * for the new recipe when it is not already in the cookbook, so an
+   * own export re-imported after the original was deleted keeps its
+   * id (and its public record) instead of minting a fresh one.
+   */
+  sourceId?: string
   /**
    * Non-fatal notes from the importer (Wave 4B H10: the web-page
    * importer reports each photo it dropped and why; M20: a Markdown

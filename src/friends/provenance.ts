@@ -19,7 +19,7 @@
 import { secretKv } from '../secrets/secretStore'
 import type { KeyValueStore } from '../identity/identity'
 
-const PROVENANCE_KEY = 'longtable:received-provenance:v1'
+export const PROVENANCE_KEY = 'longtable:received-provenance:v1'
 
 export interface ReceivedProvenance {
   /** DID of the friend who shared the recipe. */

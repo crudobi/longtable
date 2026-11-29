@@ -683,13 +683,13 @@ async function route(
     // M24: a URL source goes to the URL importer, and source
     // timestamps ride through from the importer and are kept on
     // create — a backup restores with its original times.
-    const { recipes, warnings, timestamps } = await runImporter(
+    const { recipes, warnings, timestamps, provenance, sourceIds } = await runImporter(
       r.importerId,
       url !== undefined
         ? { kind: 'url', url }
         : { kind: 'text', text: text as string },
     )
-    const ids = await host.importRecipes(recipes, timestamps)
+    const ids = await host.importRecipes(recipes, timestamps, { provenance, sourceIds })
     return ok(201, { importer: r.importerId, imported: ids, count: ids.length, warnings })
   }
 

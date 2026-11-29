@@ -22,12 +22,15 @@ export interface KeyValueStore {
   setItem(key: string, value: string): void
 }
 
-export function memoryStore(): KeyValueStore {
+export function memoryStore(): KeyValueStore & { removeItem: (key: string) => void } {
   const map = new Map<string, string>()
   return {
     getItem: (k) => (map.has(k) ? map.get(k)! : null),
     setItem: (k, v) => {
       map.set(k, v)
+    },
+    removeItem: (k) => {
+      map.delete(k)
     },
   }
 }
@@ -516,9 +519,20 @@ export async function createRecipesAtomic(
   // in for createdAt too, so a source that only kept one time still
   // restores coherently; absent entries create "now", as before.
   timestamps?: (SourceTimestamps | undefined)[],
+  // Optional per-recipe source ids (an export's own ids), parallel to
+  // `inputs` (2026-11-28 fix wave): a recipe whose id is not already
+  // in the cookbook is created under that id (restoreRecipe), so an own
+  // export re-imported after the original was deleted keeps its id —
+  // and its public record — instead of minting a fresh one that would
+  // orphan the original on re-publish. An id that IS already in the
+  // cookbook falls back to a fresh id (the UI pre-filters duplicates;
+  // this is defense in depth for other callers).
+  sourceIds?: (string | undefined)[],
 ): Promise<string[]> {
   const ids: string[] = []
   try {
+    const snap = await index.doc()
+    const existing = new Set(Object.keys(snap?.recipes ?? {}))
     for (let i = 0; i < inputs.length; i++) {
       const ts = timestamps?.[i]
       const stamp =
@@ -528,7 +542,17 @@ export async function createRecipesAtomic(
               updatedAt: ts.updatedAt ?? ts.createdAt,
             }
           : undefined
-      const summary = await createRecipe(repo, index, inputs[i], stamp)
+      const preserved = sourceIds?.[i]
+      const summary =
+        preserved !== undefined && !existing.has(preserved)
+          ? await restoreRecipe(repo, index, preserved, {
+              ...inputs[i],
+              photos: inputs[i].photos ?? [],
+              createdAt: stamp?.createdAt ?? '',
+              updatedAt: stamp?.updatedAt ?? '',
+            })
+          : await createRecipe(repo, index, inputs[i], stamp)
+      existing.add(summary.id)
       ids.push(summary.id)
     }
     return ids

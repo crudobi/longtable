@@ -25,22 +25,35 @@ const mocks = vi.hoisted(() => ({
   unfriendAndRekey: vi.fn(async () => {}),
 }))
 
-vi.mock('../friends/friends', () => ({
-  createFriendInvite: mocks.createFriendInvite,
-  getFriend: mocks.getFriend,
-  joinFriendChannel: mocks.joinFriendChannel,
-  listFriends: mocks.listFriends,
-  parseFriendInvite: mocks.parseFriendInvite,
-  runPairing: mocks.runPairing,
-}))
+// The mocked modules are also imported by src/backup/backup.ts (via
+// the panel's import chain), which needs their real exports — key
+// constants, loaders — to exist. Spread the real modules and override
+// only the panel-facing functions, so a new real export never breaks
+// this suite again.
+vi.mock('../friends/friends', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../friends/friends')>()
+  return {
+    ...actual,
+    createFriendInvite: mocks.createFriendInvite,
+    getFriend: mocks.getFriend,
+    joinFriendChannel: mocks.joinFriendChannel,
+    listFriends: mocks.listFriends,
+    parseFriendInvite: mocks.parseFriendInvite,
+    runPairing: mocks.runPairing,
+  }
+})
 
-vi.mock('../friends/service', () => ({
-  getDisplayName: mocks.getDisplayName,
-  importReceivedShares: mocks.importReceivedShares,
-  listReceivedShares: mocks.listReceivedShares,
-  setDisplayName: mocks.setDisplayName,
-  unfriendAndRekey: mocks.unfriendAndRekey,
-}))
+vi.mock('../friends/service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../friends/service')>()
+  return {
+    ...actual,
+    getDisplayName: mocks.getDisplayName,
+    importReceivedShares: mocks.importReceivedShares,
+    listReceivedShares: mocks.listReceivedShares,
+    setDisplayName: mocks.setDisplayName,
+    unfriendAndRekey: mocks.unfriendAndRekey,
+  }
+})
 
 import { FriendsPanel } from '../components/FriendsPanel'
 import type { Identity } from '../identity/identity'

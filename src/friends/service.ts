@@ -70,7 +70,7 @@ import {
   type IndexHandle,
 } from '../store/recipes'
 
-const NAME_KEY = 'longtable:display-name'
+export const NAME_KEY = 'longtable:display-name'
 export const RECEIVED_KEY = 'longtable:received-shares'
 
 export function getDisplayName(kv: KeyValueStore = secretKv): string {
@@ -337,7 +337,7 @@ export interface PendingRevocation {
   failures: Record<string, string>
 }
 
-const PENDING_REVOCATIONS_KEY = 'longtable:pending-revocations:v1'
+export const PENDING_REVOCATIONS_KEY = 'longtable:pending-revocations:v1'
 
 export function loadPendingRevocations(
   kv: KeyValueStore = secretKv,

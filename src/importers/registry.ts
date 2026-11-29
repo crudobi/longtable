@@ -22,6 +22,7 @@ import {
   isValidIsoTimestamp,
   validateImportedRecipe,
   type ImporterInput,
+  type ImportProvenance,
   type RecipeImporter,
 } from './contract'
 import { jsonImporter } from './jsonImporter'
@@ -167,6 +168,10 @@ export async function runImporter(
   warnings: string[]
   /** Per-recipe source timestamps (M24), parallel to `recipes`. */
   timestamps: (SourceTimestamps | undefined)[]
+  /** Per-recipe provenance (received copies), parallel to `recipes`. */
+  provenance: (ImportProvenance | undefined)[]
+  /** Per-recipe source ids (an export's own ids), parallel to `recipes`. */
+  sourceIds: (string | undefined)[]
 }> {
   const importer = registry.get(id)
   if (!importer) throw new ImporterError('That importer is not available.')
@@ -210,6 +215,8 @@ export async function runImporter(
   const warnings: string[] = []
   const imageCidsByIndex = new Map<number, string[]>()
   const timestampsByIndex = new Map<number, SourceTimestamps>()
+  const provenanceByIndex = new Map<number, ImportProvenance>()
+  const sourceIdsByIndex = new Map<number, string>()
   raw.forEach((r, i) => {
     if (typeof r !== 'object' || r === null || Array.isArray(r)) return
     const rec = r as Record<string, unknown>
@@ -243,6 +250,31 @@ export async function runImporter(
           : {}),
       })
     }
+    // Provenance + source id (2026-11-28 fix wave): import-time only,
+    // like timestamps — validated here, handed to the caller, never
+    // stored by validation.
+    if (rec.provenance !== undefined) {
+      const label = `${importer.name}, recipe ${i + 1}`
+      const prov = rec.provenance as Record<string, unknown>
+      if (
+        typeof prov !== 'object' ||
+        prov === null ||
+        typeof prov.ownerDid !== 'string' ||
+        !prov.ownerDid.startsWith('did:key:z') ||
+        (prov.ownerName !== undefined && typeof prov.ownerName !== 'string') ||
+        (prov.recipeId !== undefined && typeof prov.recipeId !== 'string')
+      ) {
+        throw new ImporterError(`${label}: "provenance" names no valid owner DID.`)
+      }
+      provenanceByIndex.set(i, {
+        ownerDid: prov.ownerDid as string,
+        ...(typeof prov.ownerName === 'string' ? { ownerName: prov.ownerName } : {}),
+        ...(typeof prov.recipeId === 'string' ? { recipeId: prov.recipeId } : {}),
+      })
+    }
+    if (typeof rec.sourceId === 'string' && rec.sourceId.trim()) {
+      sourceIdsByIndex.set(i, rec.sourceId)
+    }
   })
   const recipes = raw.map((r, i) => validateImportedRecipe(r, importer.name, i))
   for (const [i, cids] of imageCidsByIndex) {
@@ -275,5 +307,7 @@ export async function runImporter(
     }
   }
   const timestamps = recipes.map((_, i) => timestampsByIndex.get(i))
-  return { importer, recipes, warnings, timestamps }
+  const provenance = recipes.map((_, i) => provenanceByIndex.get(i))
+  const sourceIds = recipes.map((_, i) => sourceIdsByIndex.get(i))
+  return { importer, recipes, warnings, timestamps, provenance, sourceIds }
 }

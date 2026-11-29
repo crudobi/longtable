@@ -25,6 +25,8 @@ import {
 } from '../store/recipes'
 import { getOrCreateIdentity } from '../identity/identity'
 import { listFriends } from '../friends/friends'
+import { recordReceivedProvenance } from '../friends/provenance'
+import type { ImportProvenance } from '../importers/contract'
 import { friendlyError } from '../friendlyError'
 import { getPublication } from '../public/publish'
 import { PublicCopyLiveError } from '../recipeFlows'
@@ -129,10 +131,17 @@ export interface LocalApiHost {
     tier: 'private' | 'public',
   ): Promise<VisibilityChange>
   /** Create the validated recipes, optionally with per-recipe source
-   *  timestamps (M24), parallel to `inputs`. */
+   *  timestamps (M24), parallel to `inputs`. The optional `extra`
+   *  carries provenance + source ids (2026-11-28 fix wave), parallel
+   *  to `inputs`: received copies are recorded under their new ids and
+   *  own exports keep their ids when free. */
   importRecipes(
     inputs: RecipeInput[],
     timestamps?: (SourceTimestamps | undefined)[],
+    extra?: {
+      provenance?: (ImportProvenance | undefined)[]
+      sourceIds?: (string | undefined)[]
+    },
   ): Promise<string[]>
   /** Names + DIDs only — never pair secrets or shelf internals. */
   listFriends(): { name: string; did: string }[]
@@ -431,20 +440,37 @@ export function createLocalApiHost(hooks: LocalApiHostHooks = {}): LocalApiHost 
       }
     },
 
-    async importRecipes(inputs, timestamps) {
+    async importRecipes(inputs, timestamps, extra) {
       const idx = await index()
       // H11: atomic, best-effort — a mid-loop store failure rolls back
       // what was already created and says so, instead of leaving a
       // partial import behind a "nothing was changed" 500.
       let ids: string[]
       try {
-        ids = await createRecipesAtomic(repo(), idx, inputs, timestamps)
+        ids = await createRecipesAtomic(repo(), idx, inputs, timestamps, extra?.sourceIds)
       } catch (e) {
         throw new LocalApiError(
           500,
           e instanceof Error ? e.message : 'The import failed and nothing was imported.',
         )
       }
+      // Provenance (2026-11-28 fix wave): a received copy imported
+      // through the API is recorded under its new id, exactly like the
+      // UI path — the publish/share gates refuse it as not-ours either
+      // way.
+      extra?.provenance?.forEach((prov, i) => {
+        if (!prov || ids[i] === undefined) return
+        recordReceivedProvenance(
+          ids[i],
+          {
+            ownerDid: prov.ownerDid,
+            ownerName: prov.ownerName ?? '',
+            recipeId: prov.recipeId ?? extra.sourceIds?.[i] ?? '',
+            receivedAt: new Date().toISOString(),
+          },
+          hooks.kv,
+        )
+      })
       hooks.onChanged?.()
       return ids
     },
