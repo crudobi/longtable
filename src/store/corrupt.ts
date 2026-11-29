@@ -99,6 +99,8 @@ export function corruptStoreLabel(key: string): string {
       return 'pending unfriend list'
     case 'longtable:received-provenance:v1':
       return 'received-recipe provenance'
+    case 'longtable:pinned-devices:v1':
+      return 'device pins'
     case 'longtable:localapi':
       return 'local API settings'
     default:

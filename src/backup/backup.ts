@@ -360,6 +360,18 @@ function parseBackupFile(text: string): BackupFileV1 {
   if (!isRecord(parsed)) {
     throw new BackupError('That file is not a Longtable backup (expected a JSON object).')
   }
+  if (
+    parsed.format === BACKUP_FORMAT &&
+    typeof parsed.version === 'number' &&
+    parsed.version > BACKUP_VERSION
+  ) {
+    // L6: a newer format version means a newer app made this file —
+    // say so, instead of the generic "not a backup" rejection.
+    throw new BackupError(
+      `That backup was made by a newer version of Longtable ` +
+        `(v${parsed.version}) — update the app to open it.`,
+    )
+  }
   if (parsed.format !== BACKUP_FORMAT || parsed.version !== BACKUP_VERSION) {
     throw new BackupError(
       `That file is not a ${BACKUP_FORMAT} v${BACKUP_VERSION} backup ` +
@@ -1209,14 +1221,15 @@ export async function restoreBackup(
     clearCorruptStore(SHARES_KEY)
     clearCorruptStore(RECEIVED_KEY)
     clearCorruptStore(PUBLICATIONS_KEY)
-    // Rel NEW-M4: the three stores routed through assertStoreWritable
+    // Rel NEW-M4: the stores routed through assertStoreWritable
     // refuse to overwrite corrupt bytes — restore clears their
     // records first, like the stores above, so a restore over damaged
-    // used-invites / pending-revocations / provenance bytes replaces
-    // them instead of failing mid-write.
+    // used-invites / pending-revocations / provenance / device-pin
+    // bytes replaces them instead of failing mid-write.
     clearCorruptStore(USED_INVITES_KEY)
     clearCorruptStore(PENDING_REVOCATIONS_KEY)
     clearCorruptStore(PROVENANCE_KEY)
+    clearCorruptStore(DEVICE_PINS_KEY)
     // The DID-mismatch check happens BEFORE the write: passing the
     // expected DID makes restoreIdentitySecret throw before storing
     // anything, so a mismatch can no longer strand a half-written

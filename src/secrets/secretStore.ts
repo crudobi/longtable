@@ -418,6 +418,19 @@ export function createSecretStore(
     // before a kill skipped the clear). A read failure is 'failed',
     // never mistaken for 'absent' — a decrypt failure must not clear
     // the legacy copy or claim the key is gone.
+    // L18: a Keystore value that fails its read-back is untrustworthy —
+    // remove it, so the next launch does not take the 'already-secure'
+    // path on bytes that never verified and clear the legacy copy
+    // without validating it. Best-effort: the outcome stays 'failed'
+    // either way. (A read FAILURE is different — an unreadable value
+    // is never removed; only a proven mismatch is.)
+    async function removeBadKeystoreValue(): Promise<void> {
+      try {
+        await backend.remove(key)
+      } catch {
+        /* the bad value stays, but the outcome is still 'failed' */
+      }
+    }
     let stored: string | null
     try {
       stored = await backend.get(key)
@@ -432,6 +445,7 @@ export function createSecretStore(
       try {
         await backend.set(key, value)
         if ((await backend.get(key)) !== value) {
+          await removeBadKeystoreValue()
           return { outcome: 'failed', legacyCleared: false }
         }
       } catch {
@@ -454,6 +468,7 @@ export function createSecretStore(
         try {
           await backend.set(key, legacy)
           if ((await backend.get(key)) !== legacy) {
+            await removeBadKeystoreValue()
             return { outcome: 'failed', legacyCleared: false }
           }
         } catch {
@@ -478,6 +493,7 @@ export function createSecretStore(
         await backend.set(key, legacy)
         // Verify the move before clearing the only other copy.
         if ((await backend.get(key)) !== legacy) {
+          await removeBadKeystoreValue()
           return { outcome: 'failed', legacyCleared: false }
         }
       } catch {

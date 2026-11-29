@@ -105,15 +105,19 @@ switch (cmd) {
     out = await api('DELETE', `/v1/recipes/${args[0]}`, { confirm: true });
     break;
   case 'import':
+    // Importing creates recipes: the API requires an explicit confirm,
+    // like deleting.
     out = await api('POST', '/v1/import', {
       importerId: args[0],
       text: readFileSync(args[1], 'utf8'),
+      confirm: true,
     });
     break;
   case 'import-url':
     out = await api('POST', '/v1/import', {
       importerId: args[0],
       url: args[1],
+      confirm: true,
     });
     break;
   default:

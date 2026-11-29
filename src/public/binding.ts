@@ -99,6 +99,7 @@ import { cryptoReady, publicKeyFromDid, type KeyValueStore } from '../identity/i
 import { utf8ToU8 } from '../identity/codec'
 import { pubkeyBindingMessage, pubkeyRkeyForDeviceDid, type PubkeyRecord } from './publish'
 import { isSafeEndpointUrl } from '../hubs/endpointUrls'
+import { readStoredJson } from '../store/corrupt'
 
 /** The public PLC directory (overridable per call for testnets). */
 export const DEFAULT_PLC_URL = 'https://plc.directory'
@@ -527,25 +528,27 @@ export async function fetchAuthorBinding(
 export type DevicePins = Record<string, Record<string, string>>
 
 export function loadDevicePins(kv: KeyValueStore): DevicePins {
-  try {
-    const raw = kv.getItem(DEVICE_PINS_KEY)
-    if (!raw) return {}
-    const obj: unknown = JSON.parse(raw)
-    if (typeof obj !== 'object' || obj === null) return {}
-    const pins: DevicePins = {}
-    for (const [did, devices] of Object.entries(obj as Record<string, unknown>)) {
-      if (typeof devices !== 'object' || devices === null) continue
-      const per: Record<string, string> = {}
-      for (const [deviceDid, at] of Object.entries(devices as Record<string, unknown>)) {
-        if (typeof at === 'string') per[deviceDid] = at
-      }
-      pins[did] = per
+  // L16: read through the shared corrupt-store path — damaged bytes
+  // are quarantined (preserved) and registered, and read as empty.
+  // A corrupt pin store is not a verification failure — start fresh.
+  const read = readStoredJson(kv, DEVICE_PINS_KEY)
+  if (read.status !== 'ok') return {}
+  return filterDevicePins(read.value)
+}
+
+/** Drop malformed entries from a parsed pins value — one bad record never wipes the rest. */
+function filterDevicePins(obj: unknown): DevicePins {
+  if (typeof obj !== 'object' || obj === null) return {}
+  const pins: DevicePins = {}
+  for (const [did, devices] of Object.entries(obj as Record<string, unknown>)) {
+    if (typeof devices !== 'object' || devices === null) continue
+    const per: Record<string, string> = {}
+    for (const [deviceDid, at] of Object.entries(devices as Record<string, unknown>)) {
+      if (typeof at === 'string') per[deviceDid] = at
     }
-    return pins
-  } catch {
-    // A corrupt pin store is not a verification failure — start fresh.
-    return {}
+    pins[did] = per
   }
+  return pins
 }
 
 /** 'known' when this author+device was pinned before, else 'new'. */
@@ -564,7 +567,13 @@ export function recordDevicePin(
   accountDid: string,
   deviceDid: string,
 ): void {
-  const pins = loadDevicePins(kv)
+  // L16: never overwrite corrupt pins — the damaged bytes are
+  // quarantined for restore, and a fresh pin would destroy the only
+  // record of what was there. Restore clears the corruption record
+  // first (backup.ts), so a restore over damaged pins still works.
+  const read = readStoredJson(kv, DEVICE_PINS_KEY)
+  if (read.status === 'corrupt') return
+  const pins = read.status === 'ok' ? filterDevicePins(read.value) : {}
   if (typeof pins[accountDid]?.[deviceDid] === 'string') return
   if (!pins[accountDid]) pins[accountDid] = {}
   pins[accountDid][deviceDid] = new Date().toISOString()

@@ -26,8 +26,9 @@
  *    session exists, before anything is written). 'friends-only' is
  *    refused with a plain explanation — choosing friends is an in-app
  *    act, and faking the tier without the encrypted shares would lie.
- *  - Destructive calls need an explicit human gate (H12): DELETE, and
- *    any create/update that makes a recipe public, require
+ *  - Destructive calls need an explicit human gate (H12): DELETE, any
+ *    create/update that makes a recipe public, and POST /v1/import
+ *    (N-L5: an import creates up to 500 recipes at once) require
  *    `"confirm": true` in the JSON body — the API's equivalent of the
  *    UI's delete / make-public confirm dialogs. The token authorizes
  *    the caller; the confirm proves the caller meant this irreversible
@@ -677,6 +678,12 @@ async function route(
     if (url === '') {
       throw new LocalApiError(400, '"url" must not be empty.')
     }
+    // N-L5: an import creates up to 500 recipes at once — it needs
+    // the same explicit confirm as a delete (H12), before any work.
+    requireConfirm(
+      parseConfirmField(r),
+      'Importing creates new recipes in this cookbook.',
+    )
     await ensurePluginsLoaded()
     // runImporter validates every recipe; one bad recipe fails the
     // whole import and nothing is saved (same atomicity as the UI).

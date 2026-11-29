@@ -357,8 +357,13 @@ describe('longtable-json export', () => {
   })
 
   it('rejects a file claiming another format version', () => {
+    // L6: a newer version says so, instead of the generic rejection.
     expect(() =>
       parseExport(JSON.stringify({ format: 'longtable-json', version: 99, exportedAt: FIXED_TS, recipes: [], friends: [] })),
+    ).toThrow(/newer version/)
+    // A wrong format (not a newer version) still gets the generic rejection.
+    expect(() =>
+      parseExport(JSON.stringify({ format: 'longtable-json', version: 0, exportedAt: FIXED_TS, recipes: [], friends: [] })),
     ).toThrow(/not a longtable-json v1 export/)
   })
 })
@@ -378,6 +383,15 @@ describe('encrypted backup', () => {
     expect(base64ToU8(file.salt as string).length).toBe(16)
     expect(base64ToU8(file.nonce as string).length).toBe(24)
     expect(file.ciphertext).toBeTruthy()
+  })
+
+  it('a backup made by a newer version says so instead of "not a backup" (L6)', async () => {
+    const p = await populate()
+    const plain = await collectBackup(p.repo, p.kv, await getOrCreateIdentity(p.kv))
+    const fileText = await createEncryptedBackup(plain, PASS)
+    const file = JSON.parse(fileText) as Record<string, unknown>
+    file.version = 2
+    await expect(decryptBackupFile(JSON.stringify(file), PASS)).rejects.toThrow(/newer version/)
   })
 
   it('restores identical state after a full wipe (DID, recipes, friends, vault, shares, shelves)', async () => {

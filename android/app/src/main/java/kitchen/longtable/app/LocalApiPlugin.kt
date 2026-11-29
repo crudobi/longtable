@@ -179,8 +179,12 @@ class LocalApiPlugin : Plugin() {
                 break // socket closed by stop()
             }
             // S20: refuse past the connection cap instead of
-            // spawning another thread for it.
-            if (activeConnections.get() >= MAX_CONNECTIONS) {
+            // spawning another thread for it. N-L4: increment FIRST,
+            // then check — the old check-then-increment let two
+            // threads both pass before either incremented, admitting
+            // connections past the cap.
+            if (activeConnections.incrementAndGet() > MAX_CONNECTIONS) {
+                activeConnections.decrementAndGet()
                 try {
                     writeResponse(
                         socket.getOutputStream(), 503,
@@ -194,7 +198,6 @@ class LocalApiPlugin : Plugin() {
                 }
                 continue
             }
-            activeConnections.incrementAndGet()
             val t = Thread({ handleConnection(socket) }, "longtable-localapi-conn")
             t.isDaemon = true
             t.start()

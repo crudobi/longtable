@@ -220,6 +220,26 @@ describe('migration', () => {
     const report = await store.initSecrets()
     expect(report.perKey[IDENTITY_KEY].outcome).toBe('failed')
     expect(local.getItem(IDENTITY_KEY)).toBe('legacy-secret')
+    // L18: the bad Keystore value is removed, so the next launch does
+    // not take the 'already-secure' path on bytes that never verified.
+    expect(backend.map.has(IDENTITY_KEY)).toBe(false)
+    // And the retry — with the backend behaving again — migrates the
+    // legacy copy instead of trusting the removed value.
+    backend.corruptGet.delete(IDENTITY_KEY)
+    const retry = freshStore(backend, local)
+    const retryReport = await retry.store.initSecrets()
+    expect(retryReport.perKey[IDENTITY_KEY].outcome).toBe('moved')
+    expect(local.getItem(IDENTITY_KEY)).toBeNull()
+  })
+
+  it('a read-back mismatch on a pre-init write also removes the bad value', async () => {
+    const { backend, store } = freshStore()
+    backend.corruptGet.add(IDENTITY_KEY)
+    // A write that lands before init finishes: the mirror is newest.
+    store.kv.setItem(IDENTITY_KEY, 'early-secret')
+    const report = await store.initSecrets()
+    expect(report.perKey[IDENTITY_KEY].outcome).toBe('failed')
+    expect(backend.map.has(IDENTITY_KEY)).toBe(false)
   })
 
   it('an unreadable Keystore entry reports failed, never absent', async () => {

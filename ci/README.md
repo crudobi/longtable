@@ -282,13 +282,39 @@ git verify-tag v0.2.3                      # sanity check before pushing
 
 Rotating the key means replacing `tag-signing-key.pub` with the new
 public key (old tags stay verifiable in git history; only HEAD tags
-are checked per run). The proof harness
+are checked per run). No passphrase is an accepted residual (Wave 8, sec L-NEW-9): the
+pipeline only verifies signatures — the operator signs interactively
+on the build box — and a passphrase would leave a secret the operator
+does not hold. The key expires 2028-11-21; rotation is replacing the
+pinned public key, as above. The proof harness
 `ci/test-tag-trigger.sh` covers the verifier with throwaway test
 keys: pass on a pinned-key signature, fail-closed on unsigned,
 wrong-key, lightweight, and missing-key cases, plus multiple-tags,
 mktemp-failure, and subkey-signature cases, the tag-object-hash
 re-run, and the github-release idempotent skip/mismatch (stubbed
 `gh`).
+
+## Branch protection (sec M-NEW-6)
+
+The live branch protection on `main` is accident-prevention only,
+not a review control — say so plainly, because the pipeline's own
+gates are what stand between a bad commit and a release:
+
+- One approval is required, but `enforce_admins` is false and the
+  repository owner pushes directly to `main`, so the approval is not
+  enforced on the only account that lands changes.
+- No required status checks and no required signatures are configured
+  on the branch itself; the equivalent checks live in the pipeline
+  (`secret-scan`, `tag-verify`, typecheck, lint, unit + AppView
+  tests, the e2e proofs), which runs on every commit to `main` and
+  fails closed.
+
+What the protection does buy: no force-push and no branch deletion
+by accident. A pull-request workflow with `enforce_admins=true`
+would make the approval real, but that is a workflow decision for
+the user (a second reviewer, or the owner reviewing their own
+work) — it is not adopted here, and this section must not be read
+as claiming the approval gate holds.
 
 ## Hash-pinned scanner (H3)
 

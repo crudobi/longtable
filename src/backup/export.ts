@@ -187,6 +187,18 @@ export function parseExport(text: string): LongtableExport {
   if (!isRecord(parsed)) {
     throw new ExportError('That file is not a Longtable export (expected a JSON object).')
   }
+  if (
+    parsed.format === EXPORT_FORMAT &&
+    typeof parsed.version === 'number' &&
+    parsed.version > EXPORT_VERSION
+  ) {
+    // L6: a newer format version means a newer app made this file —
+    // say so, instead of the generic "not an export" rejection.
+    throw new ExportError(
+      `That export was made by a newer version of Longtable ` +
+        `(v${parsed.version}) — update the app to open it.`,
+    )
+  }
   if (parsed.format !== EXPORT_FORMAT || parsed.version !== EXPORT_VERSION) {
     throw new ExportError(
       `That file is not a ${EXPORT_FORMAT} v${EXPORT_VERSION} export ` +

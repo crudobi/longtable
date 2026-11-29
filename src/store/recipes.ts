@@ -999,7 +999,18 @@ export async function deleteRecipe(
   // L-N3: an in-memory (degraded) doc has no persistence to clear;
   // dropping it from the cache is the whole wipe.
   if (cached?.persistence) {
-    await cached.persistence.clearData()
+    // L3: the index entry is already gone, so the delete is
+    // semantically complete — a wipe failure must not throw and leave
+    // the caller thinking the delete failed (the doc would stay on
+    // disk, unreachable from the index).
+    try {
+      await cached.persistence.clearData()
+    } catch (e) {
+      console.warn(
+        'deleteRecipe: doc wipe failed after the index entry was removed',
+        e,
+      )
+    }
   }
   await flushQuietly(repo)
 }

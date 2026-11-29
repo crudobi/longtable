@@ -17,7 +17,12 @@
 import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createRepo } from '../store/repo'
-import { memoryStore, type KeyValueStore } from '../store/recipes'
+import {
+  deleteRecipe,
+  getOrCreateIndex,
+  memoryStore,
+  type KeyValueStore,
+} from '../store/recipes'
 import { saveFriend, type FriendRecord } from '../friends/friends'
 import { createLocalApiHost, type LocalApiHost } from '../localapi/host'
 import {
@@ -48,6 +53,23 @@ function makeHost(hooks: Parameters<typeof createLocalApiHost>[0] = {}) {
     repo: createRepo(`longtable-localapi-test-${dbCounter}`),
     kv,
     ...hooks,
+  })
+}
+
+// L24: deletes go through the UI flow hook — this test double performs
+// the plain store delete the app flow ends with (no public copy in
+// these tests, so the flow is just the delete).
+function makeHostWithDelete() {
+  dbCounter += 1
+  const repo = createRepo(`longtable-localapi-test-${dbCounter}`)
+  return createLocalApiHost({
+    repo,
+    kv,
+    applyDelete: async (id: string) => {
+      const idx = await getOrCreateIndex(repo, kv)
+      await deleteRecipe(repo, idx, id)
+      return []
+    },
   })
 }
 
@@ -163,6 +185,7 @@ describe('localhost API auth', () => {
 
 describe('localhost API recipes', () => {
   it('create → list → get → update → delete, with UI-shaped data', async () => {
+    host = makeHostWithDelete()
     const created = await call(req('POST', '/v1/recipes', { body: soupBody }))
     expect(created.status).toBe(201)
     const { id } = created.body as { id: string }
@@ -348,6 +371,7 @@ describe('localhost API confirm gate + warnings (H12/H13)', () => {
   })
 
   it('DELETE with confirm:true deletes and reports a warnings array', async () => {
+    host = makeHostWithDelete()
     const created = await call(req('POST', '/v1/recipes', { body: soupBody }))
     const { id } = created.body as { id: string }
     const del = await call(req('DELETE', `/v1/recipes/${id}`, { body: { confirm: true } }))
@@ -355,6 +379,18 @@ describe('localhost API confirm gate + warnings (H12/H13)', () => {
     expect((del.body as { warnings: unknown }).warnings).toEqual([])
     const got = await call(req('GET', `/v1/recipes/${id}`))
     expect(got.status).toBe(404)
+  })
+
+  it('DELETE without the UI flow hook is refused with 422 (L24)', async () => {
+    // The default host has no applyDelete — the API must not fall
+    // back to a raw store delete that skips the public-copy checks.
+    const created = await call(req('POST', '/v1/recipes', { body: soupBody }))
+    const { id } = created.body as { id: string }
+    const del = await call(req('DELETE', `/v1/recipes/${id}`, { body: { confirm: true } }))
+    expect(del.status).toBe(422)
+    expect((del.body as { error: string }).error).toMatch(/only be deleted in the Longtable app/)
+    const got = await call(req('GET', `/v1/recipes/${id}`))
+    expect(got.status).toBe(200)
   })
 
   it('DELETE of an unknown id is 404 even without confirm', async () => {
@@ -412,6 +448,7 @@ describe('localhost API confirm gate + warnings (H12/H13)', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({ title: 'Via API', ingredients: [], steps: [] }),
         },
       }),
@@ -427,6 +464,7 @@ describe('localhost API import', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({
             title: 'Imported Via API',
             ingredients: ['pasta'],
@@ -445,16 +483,32 @@ describe('localhost API import', () => {
   it('a bad import fails whole and saves nothing', async () => {
     const res = await call(
       req('POST', '/v1/import', {
-        body: { importerId: 'longtable-json', text: '{"ingredients": []}' },
+        body: { importerId: 'longtable-json',
+          confirm: true, text: '{"ingredients": []}' },
       }),
     )
     expect(res.status).toBe(422)
     const list = await call(req('GET', '/v1/recipes'))
     expect((list.body as { recipes: unknown[] }).recipes).toHaveLength(0)
     const unknown = await call(
-      req('POST', '/v1/import', { body: { importerId: 'nope', text: 'x' } }),
+      req('POST', '/v1/import', { body: { importerId: 'nope', text: 'x', confirm: true } }),
     )
     expect(unknown.status).toBe(422)
+  })
+
+  it('import without confirm is refused with 422 and saves nothing (N-L5)', async () => {
+    const res = await call(
+      req('POST', '/v1/import', {
+        body: {
+          importerId: 'longtable-json',
+          text: JSON.stringify({ title: 'No Confirm', ingredients: [], steps: [] }),
+        },
+      }),
+    )
+    expect(res.status).toBe(422)
+    expect((res.body as { error: string }).error).toMatch(/confirm/i)
+    const list = await call(req('GET', '/v1/recipes'))
+    expect((list.body as { recipes: unknown[] }).recipes).toHaveLength(0)
   })
 })
 

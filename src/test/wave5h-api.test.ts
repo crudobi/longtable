@@ -467,6 +467,7 @@ describe('M24: URL import + source timestamps', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({
             title: 'Old Soup',
             ingredients: ['water'],
@@ -489,6 +490,7 @@ describe('M24: URL import + source timestamps', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({
             format: 'longtable-export',
             version: 1,
@@ -523,6 +525,7 @@ describe('M24: URL import + source timestamps', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({
             title: 'One Time',
             ingredients: [],
@@ -541,6 +544,7 @@ describe('M24: URL import + source timestamps', () => {
       req('POST', '/v1/import', {
         body: {
           importerId: 'longtable-json',
+          confirm: true,
           text: JSON.stringify({
             title: 'Bad Time',
             ingredients: [],
@@ -599,7 +603,7 @@ describe('M24: URL import + source timestamps', () => {
     )
     const res = await call(
       req('POST', '/v1/import', {
-        body: { importerId: 'web-page', url: 'https://example.com/pancakes' },
+        body: { importerId: 'web-page', url: 'https://example.com/pancakes', confirm: true },
       }),
     )
     expect(res.status).toBe(201)
@@ -613,27 +617,28 @@ describe('M24: URL import + source timestamps', () => {
   it('import url errors: both sources, wrong importer, bad shapes', async () => {
     const both = await call(
       req('POST', '/v1/import', {
-        body: { importerId: 'web-page', text: 'x', url: 'https://example.com/x' },
+        body: { importerId: 'web-page', text: 'x', url: 'https://example.com/x', confirm: true },
       }),
     )
     expect(both.status).toBe(400)
     const neither = await call(
-      req('POST', '/v1/import', { body: { importerId: 'web-page' } }),
+      req('POST', '/v1/import', { body: { importerId: 'web-page', confirm: true } }),
     )
     expect(neither.status).toBe(400)
     const blankUrl = await call(
-      req('POST', '/v1/import', { body: { importerId: 'web-page', url: '   ' } }),
+      req('POST', '/v1/import', { body: { importerId: 'web-page', url: '   ', confirm: true } }),
     )
     expect(blankUrl.status).toBe(400)
     const wrongKind = await call(
       req('POST', '/v1/import', {
-        body: { importerId: 'longtable-json', url: 'https://example.com/x' },
+        body: { importerId: 'longtable-json',
+          confirm: true, url: 'https://example.com/x' },
       }),
     )
     expect(wrongKind.status).toBe(422)
     expect((wrongKind.body as { error: string }).error).toMatch(/url/i)
     const nonString = await call(
-      req('POST', '/v1/import', { body: { importerId: 'web-page', url: 42 } }),
+      req('POST', '/v1/import', { body: { importerId: 'web-page', url: 42, confirm: true } }),
     )
     expect(nonString.status).toBe(400)
     const list = await call(req('GET', '/v1/recipes'))

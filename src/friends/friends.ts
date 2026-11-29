@@ -208,7 +208,17 @@ export function markInviteUsed(
   peerDid: string,
   kv: KeyValueStore = secretKv,
 ): void {
-  const invites = loadUsedInvites(kv)
+  const loaded = loadUsedInvites(kv)
+  // N-L7: prune entries older than the invite TTL — the list otherwise
+  // grows one entry per pairing forever. Pruning is safe: an invite
+  // expires after the same TTL (parseFriendInvite), so a pruned entry
+  // can never be replayed. Entries with an unreadable timestamp are
+  // kept: their age cannot be proven.
+  const invites = loaded.filter((u) => {
+    const at = Date.parse(u.usedAt)
+    return Number.isNaN(at) || Date.now() - at <= INVITE_TTL_MS
+  })
+  if (invites.length !== loaded.length) saveUsedInvites(invites, kv)
   if (invites.some((u) => u.pairId === pairId && u.room === room)) return
   invites.push({ pairId, room, peerDid, usedAt: new Date().toISOString() })
   saveUsedInvites(invites, kv)

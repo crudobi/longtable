@@ -197,6 +197,28 @@ describe('recipe store', () => {
     expect(kept!.ingredients).toEqual(['2 cups flour', '1 tsp salt'])
   })
 
+  it('deleteRecipe still removes the index entry when the doc wipe fails (L3)', async () => {
+    dbCounter += 1
+    const dbName = `longtable-delete-wipe-fail-${dbCounter}`
+    const repo1 = createRepo(dbName)
+    const index1 = await getOrCreateIndex(repo1, kv)
+    const doomed = await createRecipe(repo1, index1, sample('Doomed'))
+    const survivor = await createRecipe(repo1, index1, sample('Survivor'))
+
+    // The wipe fails (IndexedDB error) after the index entry is gone.
+    for (const entry of repo1.docs.values()) {
+      if (entry.persistence) {
+        entry.persistence.clearData = async () => {
+          throw new Error('indexeddb unavailable')
+        }
+      }
+    }
+
+    await expect(deleteRecipe(repo1, index1, doomed.id)).resolves.toBeUndefined()
+    const listed = await listRecipes(index1)
+    expect(listed.map((s) => s.id)).toEqual([survivor.id])
+  })
+
   it('concurrent offline edits merge with zero field loss (no duplicate items)', async () => {
     // Simulates two devices: A and B share a doc via sync, go offline,
     // edit different fields, then sync. Yjs must merge cleanly.

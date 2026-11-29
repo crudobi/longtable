@@ -16,7 +16,6 @@ import { getRepo, type YjsStore } from '../store/repo'
 import {
   createRecipe as storeCreateRecipe,
   createRecipesAtomic,
-  deleteRecipe as storeDeleteRecipe,
   getOrCreateIndex,
   getRecipe as storeGetRecipe,
   listRecipes as storeListRecipes,
@@ -339,23 +338,28 @@ export function createLocalApiHost(hooks: LocalApiHostHooks = {}): LocalApiHost 
     },
 
     async deleteRecipe(id) {
-      let warnings: string[] = []
-      if (hooks.applyDelete) {
-        try {
-          warnings = await hooks.applyDelete(id)
-        } catch (e) {
-          // H5 (Wave 6B): the UI flow refused the delete — a live
-          // public record and no session to take it down. A refusal,
-          // not a server failure: 422, nothing deleted. M-NEW-5: the
-          // wrong-account refusal maps the same way.
-          if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
-            throw new LocalApiError(422, e.message)
-          }
-          throw e
+      // L24: no UI flow, no delete — the raw store delete skipped the
+      // public-copy / tombstone checks the flow performs, so a
+      // local-only delete could strand a live public record. Same
+      // shape as setVisibility without applyVisibility.
+      if (!hooks.applyDelete) {
+        throw new LocalApiError(
+          422,
+          'Recipes can only be deleted in the Longtable app right now.',
+        )
+      }
+      let warnings: string[]
+      try {
+        warnings = await hooks.applyDelete(id)
+      } catch (e) {
+        // H5 (Wave 6B): the UI flow refused the delete — a live
+        // public record and no session to take it down. A refusal,
+        // not a server failure: 422, nothing deleted. M-NEW-5: the
+        // wrong-account refusal maps the same way.
+        if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
+          throw new LocalApiError(422, e.message)
         }
-      } else {
-        const idx = await index()
-        await storeDeleteRecipe(repo(), idx, id)
+        throw e
       }
       hooks.onChanged?.()
       return { warnings }

@@ -297,6 +297,10 @@ Send either `"text"` or `"url"`, not both. An importer that cannot
 use a URL source (only `web-page` accepts one) is refused with
 **422**.
 
+Importing creates recipes, so it needs `"confirm": true` in the body
+— without it the call is refused with **422** and nothing is
+imported.
+
 Registered importers that accept text input include `longtable-json`
 (Longtable/JSON recipes), `mealie-json` (a Mealie `recipe.json`
 export), and `markdown-recipe` (a Markdown recipe). Validation is

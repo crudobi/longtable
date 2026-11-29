@@ -397,6 +397,10 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           the same signed pairing as the invite code, with no server in
           the path. Treat the offer and answer like the invite code:
           they carry the pairing secret, so send them only to your friend.
+          Without a hub configured this works on the same Wi-Fi or
+          local network; across networks it needs STUN/TURN from a
+          configured hub. The offer also exposes this device&apos;s IP
+          addresses to whoever receives it.
         </p>
         {!manualSupported ? (
           <p className="muted" data-testid="manual-unsupported">

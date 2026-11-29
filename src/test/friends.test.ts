@@ -36,11 +36,16 @@ import {
   createFriendInvite,
   getFriend,
   helloMessage,
+  INVITE_TTL_MS,
+  isInviteUsed,
   listFriends,
+  loadUsedInvites,
+  markInviteUsed,
   pairIdFor,
   parseFriendInvite,
   removeFriend,
   saveFriend,
+  USED_INVITES_KEY,
   type FriendRecord,
 } from '../friends/friends'
 import { createRepo } from '../store/repo'
@@ -313,3 +318,38 @@ describe('recipe visibility field', () => {
 })
 
 export type { Identity }
+
+describe('used invites (N-L7)', () => {
+  it('markInviteUsed prunes entries older than the invite TTL', () => {
+    const kv = memoryStore()
+    const staleAt = new Date(Date.now() - INVITE_TTL_MS - 60 * 60 * 1000).toISOString()
+    kv.setItem(
+      USED_INVITES_KEY,
+      JSON.stringify([
+        { pairId: 'old', room: 'r1', peerDid: 'did:plc:old', usedAt: staleAt },
+        { pairId: 'fresh', room: 'r2', peerDid: 'did:plc:fresh', usedAt: new Date().toISOString() },
+      ]),
+    )
+    markInviteUsed('new', 'r3', 'did:plc:new', kv)
+    const kept = loadUsedInvites(kv)
+    expect(kept.map((u) => u.pairId).sort()).toEqual(['fresh', 'new'])
+    // The stale invite is gone from the list, and it cannot be
+    // replayed anyway: the invite itself expired with it (24h TTL).
+    expect(isInviteUsed('old', 'r1', kv)).toBe(false)
+    expect(isInviteUsed('fresh', 'r2', kv)).toBe(true)
+  })
+
+  it('marking an already-used invite still prunes stale entries', () => {
+    const kv = memoryStore()
+    const staleAt = new Date(Date.now() - INVITE_TTL_MS - 60 * 60 * 1000).toISOString()
+    kv.setItem(
+      USED_INVITES_KEY,
+      JSON.stringify([
+        { pairId: 'old', room: 'r1', peerDid: 'did:plc:old', usedAt: staleAt },
+        { pairId: 'fresh', room: 'r2', peerDid: 'did:plc:fresh', usedAt: new Date().toISOString() },
+      ]),
+    )
+    markInviteUsed('fresh', 'r2', 'did:plc:fresh', kv)
+    expect(loadUsedInvites(kv).map((u) => u.pairId)).toEqual(['fresh'])
+  })
+})

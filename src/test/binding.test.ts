@@ -740,12 +740,15 @@ describe('device pins (trust-on-first-use)', () => {
     expect(devicePinState(pins, ACCT, author.did)).toBe('known')
   })
 
-  it('a corrupt pin store starts fresh instead of throwing', async () => {
+  it('a corrupt pin store starts fresh instead of throwing, and is never overwritten', async () => {
     const author = await identityFromSeed(SEED)
     const pins = memoryStore()
     pins.setItem('longtable:pinned-devices:v1', '{not json')
     expect(devicePinState(pins, ACCT, author.did)).toBe('new')
+    // L16: the damaged bytes are quarantined for restore — recording
+    // a pin must not destroy the only record of what was there.
     recordDevicePin(pins, ACCT, author.did)
-    expect(devicePinState(pins, ACCT, author.did)).toBe('known')
+    expect(pins.getItem('longtable:pinned-devices:v1')).toBe('{not json')
+    expect(devicePinState(pins, ACCT, author.did)).toBe('new')
   })
 })
