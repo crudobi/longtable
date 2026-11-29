@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { cidForRecord } from '@atproto/repo'
 import { RecipeIndex } from '../db.mjs'
 import { createIngestor, isWantedPath } from '../ingest.mjs'
@@ -106,6 +109,74 @@ describe('ingestor reconcile (fake verify seam)', () => {
     expect(res.ok).toBe(false)
     expect(index.count()).toBe(0)
     expect(ingestor.stats.rejected).toBe(1)
+  })
+})
+
+describe('reconcile resume cursor (L15)', () => {
+  let index, state, device, cursorPath
+  beforeEach(() => {
+    index = new RecipeIndex(':memory:')
+    state = { records: [] }
+    device = makeDevice()
+    cursorPath = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-reconcile-cursor-')) + '/cursors.json'
+  })
+  afterEach(() => index.close())
+
+  function ingestorWithBudget(maxReconcileRecords) {
+    return createIngestor({
+      index,
+      repoStateProvider: fakeProvider(state),
+      pdsUrl: 'http://localhost:2583',
+      log: { info() {}, warn() {}, error() {} },
+      maxReconcileRecords,
+      reconcileCursorPath: cursorPath,
+    })
+  }
+
+  function fiveRecipes() {
+    const binding = { collection: 'kitchen.longtable.pubkey', rkey: 'self', cid: 'cid-pk', record: bindingRecord(device, DID) }
+    return [
+      { collection: 'kitchen.longtable.recipe', rkey: 'lt-r1', cid: 'cid-1', record: signedRecipeRecord(device, DID, 'R1', ['1 egg']) },
+      { collection: 'kitchen.longtable.recipe', rkey: 'lt-r2', cid: 'cid-2', record: signedRecipeRecord(device, DID, 'R2', ['2 eggs']) },
+      { collection: 'kitchen.longtable.recipe', rkey: 'lt-r3', cid: 'cid-3', record: signedRecipeRecord(device, DID, 'R3', ['3 eggs']) },
+      { collection: 'kitchen.longtable.recipe', rkey: 'lt-r4', cid: 'cid-4', record: signedRecipeRecord(device, DID, 'R4', ['4 eggs']) },
+      { collection: 'kitchen.longtable.recipe', rkey: 'lt-r5', cid: 'cid-5', record: signedRecipeRecord(device, DID, 'R5', ['5 eggs']) },
+      binding,
+    ]
+  }
+
+  it('resumes across budget-limited passes; the sweep waits for a completing pass (S15)', async () => {
+    state.records = fiveRecipes()
+    const ingestor = ingestorWithBudget(2)
+    // Pass 1: covers lt-r1..lt-r2, cursor saved at lt-r2.
+    const res1 = await ingestor.reconcileRepo(DID)
+    expect(res1.budgetExceeded).toBe(true)
+    expect(res1.resumedFrom).toBeNull()
+    expect(index.count()).toBe(2)
+    // R1 is deleted from the repo before pass 2 — but the
+    // budget-break pass skips the sweep (S15), so its row stays.
+    state.records = state.records.filter((r) => r.rkey !== 'lt-r1')
+    // Pass 2: resumes after lt-r2, covers lt-r3..lt-r4; R1's row survives (sweep skipped).
+    const res2 = await ingestor.reconcileRepo(DID)
+    expect(res2.budgetExceeded).toBe(true)
+    expect(res2.resumedFrom).toBe('lt-r2')
+    expect(index.count()).toBe(4)
+    expect(index.search({ q: 'R1' })).toHaveLength(1)
+    // Pass 3: resumes after lt-r4, covers lt-r5, completes, cursor clears.
+    const res3 = await ingestor.reconcileRepo(DID)
+    expect(res3.budgetExceeded).toBe(false)
+    expect(res3.resumedFrom).toBe('lt-r4')
+    expect(index.count()).toBe(5)
+    // Pass 4: a full-budget pass — the budget-2 ingestor would trip
+    // again on lt-r4 and skip the sweep. The cursor cleared in pass 3,
+    // so this pass is fresh and the sweep covers R1 and drops it.
+    const full = ingestorWithBudget(5000)
+    const res4 = await full.reconcileRepo(DID)
+    expect(res4.resumedFrom).toBeNull()
+    expect(res4.deleted).toBe(1)
+    expect(index.count()).toBe(4)
+    expect(index.search({ q: 'R1' })).toHaveLength(0)
+    expect(index.search({ q: 'R5' })).toHaveLength(1)
   })
 })
 

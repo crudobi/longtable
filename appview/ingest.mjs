@@ -67,6 +67,41 @@ export function saveFirehoseCursor(cursorPath, seq) {
   fs.renameSync(tmp, cursorPath)
 }
 
+/**
+ * L15 — persisted reconcile resume cursors: a {did: rkey} map in a
+ * small JSON file next to the firehose cursor (default
+ * `<firehose-cursor>.reconcile.json`). A reconcile that stops early
+ * on its budget saves the last handled rkey per DID; the next pass
+ * resumes after it instead of re-scanning from the start, so a repo
+ * larger than the budget is eventually fully covered instead of
+ * re-processing its head forever. A corrupt/missing file means "no
+ * cursors" — the pass starts from the beginning, exactly as before.
+ */
+export function loadReconcileCursors(cursorPath) {
+  if (!cursorPath) return {}
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cursorPath, 'utf8'))
+    const map = parsed?.cursors
+    if (map === null || typeof map !== 'object' || Array.isArray(map)) return {}
+    const out = {}
+    for (const [did, rkey] of Object.entries(map)) {
+      if (typeof rkey === 'string' && rkey) out[did] = rkey
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function saveReconcileCursors(cursorPath, cursors) {
+  if (!cursorPath) return
+  const dir = path.dirname(cursorPath)
+  fs.mkdirSync(dir, { recursive: true })
+  const tmp = `${cursorPath}.tmp-${process.pid}`
+  fs.writeFileSync(tmp, JSON.stringify({ cursors, updatedAt: new Date().toISOString() }) + '\n')
+  fs.renameSync(tmp, cursorPath)
+}
+
 export function isWantedPath(path) {
   return (
     typeof path === 'string' &&
@@ -258,6 +293,10 @@ export function createIngestor(
     media = null,
     // H3: where the firehose cursor persists (null disables it).
     firehoseCursorPath = null,
+    // L15: where the per-DID reconcile resume cursors persist (null
+    // disables resume — the old from-the-start behavior). Defaults to
+    // a sibling of the firehose cursor file.
+    reconcileCursorPath = firehoseCursorPath ? `${firehoseCursorPath}.reconcile.json` : null,
     firehoseCursorSaveIntervalMs = 5000,
     // H3: a cursor'd connection that dies this fast having received
     // nothing almost certainly had its cursor rejected (too old) — drop
@@ -432,12 +471,22 @@ export function createIngestor(
     let skipSweep = bindings.size === 0 && candidates === 0 && recipeCount > 0
     const seen = new Set()
     let changed = 0
+    // L15: resume after the last handled rkey instead of re-scanning
+    // from the start. Records sort by rkey so the resume point is
+    // well-defined across passes.
+    const cursors = loadReconcileCursors(reconcileCursorPath)
+    const startRkey = cursors[did] ?? null
+    const sortedRecords = [...records].sort((a, b) =>
+      a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0,
+    )
+    let lastHandledRkey = null
     // S15: the budget clock starts with the per-record loop.
     const reconcileStartedAt = Date.now()
     let processed = 0
     let budgetExceeded = false
-    for (const entry of records) {
+    for (const entry of sortedRecords) {
       if (entry.collection !== RECIPE_COLLECTION) continue
+      if (startRkey !== null && entry.rkey <= startRkey) continue
       processed++
       // S15: stop here — do not handle this record or any after it.
       // The sweep below is skipped too (see skipSweep): `seen` is
@@ -454,6 +503,7 @@ export function createIngestor(
         )
         break
       }
+      lastHandledRkey = entry.rkey
       // Int M1: lexicon shape + field caps, before any crypto.
       const invalidReason = validateRecipeRecord(entry.record)
       if (invalidReason) {
@@ -500,25 +550,48 @@ export function createIngestor(
         stats.indexed++
       }
     }
-    // S15: an early stop leaves `seen` incomplete — sweeping would
-    // delete rows for records the budget never examined. Skip it the
-    // same way the missing-binding case does; the next sweep retries.
-    if (budgetExceeded) skipSweep = true
+    // L15: persist the resume cursor. On an early stop the next
+    // pass resumes after the last handled rkey; on completion the
+    // cursor clears so the next pass starts from the beginning again.
+    if (budgetExceeded) {
+      if (lastHandledRkey !== null) {
+        cursors[did] = lastHandledRkey
+        saveReconcileCursors(reconcileCursorPath, cursors)
+      }
+    } else if (cursors[did] !== undefined) {
+      delete cursors[did]
+      saveReconcileCursors(reconcileCursorPath, cursors)
+    }
+    // S15: on a budget break the sweep is skipped entirely — `seen`
+    // is incomplete, so sweeping would delete rows the budget never
+    // looked at. On a COMPLETING pass the sweep runs, but on a resumed
+    // pass `seen` only covers records after the resume cursor — rows
+    // at or below it were verified on earlier passes and must not be
+    // swept here. (A full interval sweep on the budget break itself
+    // was considered for L15 and set aside: it conflicts with S15's
+    // gated skip-on-break rule. The L15 fix is the resume cursor
+    // above — the tail gets indexed across passes, and deletions wait
+    // for a completing pass. A stale cursor needs no special case: a
+    // completing pass clears it, so the next pass is fresh with a full
+    // sweep and stale rows self-heal one pass later.)
+    const sweepSkipped = skipSweep || budgetExceeded
     let deleted = 0
-    if (skipSweep) {
+    if (sweepSkipped) {
       stats.sweepSkipped++
       log.warn?.(
-        `[appview] reconcile ${did}: binding missing, sweep skipped — ${index.listUrisByDid(did).length} previously-indexed rows kept until re-verified`,
+        `[appview] reconcile ${did}: sweep skipped — ${index.listUrisByDid(did).length} previously-indexed rows kept until re-verified`,
       )
     } else {
       for (const uri of index.listUrisByDid(did)) {
+        const rkey = uri.split('/').pop()
+        if (startRkey !== null && rkey <= startRkey) continue
         if (!seen.has(uri)) {
           // H1: the recipe left the index (unpublished / deleted) — its
           // media must stop being served too, not linger in the cache
           // under a year-long immutable cache-control.
           if (media) {
             try {
-              media.purgeImages(did, index.imagesForUri(uri))
+              media.purgeImages(did, index.imagesForUri(uri), index)
             } catch (err) {
               log.warn?.(`[appview] reconcile ${did}: media purge failed for ${uri}: ${err?.message ?? err}`)
             }
@@ -529,7 +602,7 @@ export function createIngestor(
       }
     }
     stats.lastReconcileAt = new Date().toISOString()
-    return { ok: true, did, indexed: changed, deleted, total: seen.size, rejected: signatureRejected + validationRejected, signatureRejected, validationRejected, budgetExceeded, processed, sweepSkipped: skipSweep, bindingReason, bindings: bindings.size }
+    return { ok: true, did, indexed: changed, deleted, total: seen.size, rejected: signatureRejected + validationRejected, signatureRejected, validationRejected, resumedFrom: startRkey ?? null, budgetExceeded, processed, sweepSkipped, bindingReason, bindings: bindings.size }
   }
 
   /**

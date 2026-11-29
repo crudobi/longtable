@@ -5,6 +5,7 @@
     "@capacitor/core": "^8.0.0",
     "libsodium-wrappers": "^0.8.4",
     "libsodium-wrappers-sumo": "^0.8.4",
+    "multiformats": "9.9.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-qr-code": "^2.2.0",

@@ -37,6 +37,7 @@
  * input. (libsodium itself is the one dependency; see package.json.)
  */
 import sodium from 'libsodium-wrappers'
+import { CID } from 'multiformats/cid'
 
 /** The pubkey binding collection (same literal as db.mjs). */
 const PUBKEY_COLLECTION = 'kitchen.longtable.pubkey'
@@ -77,8 +78,16 @@ export function cidObjectToString(ref) {
   if (ref.multihash == null || typeof ref.toString !== 'function') return null
   const s = ref.toString()
   if (typeof s !== 'string' || s.length === 0) return null
-  if (!/^b[a-z2-7]+$/.test(s) && !/^z[1-9A-HJ-NP-Za-km-z]+$/.test(s)) return null
-  return s
+  // N-A: re-derive the CID from its parts and accept only when the
+  // re-derived string equals the claimed one. A regex only checks the
+  // spelling — a duck-type forgery (right-shaped object, wrong digest)
+  // re-derives differently, and an out-of-range version/code throws
+  // instead of passing.
+  try {
+    return CID.create(ref.version, ref.code, ref.multihash).toString() === s ? s : null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -95,12 +104,27 @@ export function cidObjectToString(ref) {
  * CID while the signer hashed it as `undefined` — the same record
  * verified differently on each side.)
  */
+// L9: canonical CID form (v1 base32) — a v0 CID (`Qm...`) and its v1
+// spelling name the same blob and must hash identically. The signer
+// (publish.ts recordImageCids) canonicalizes the same way, so both
+// sides agree on the hash input regardless of which spelling a record
+// or CAR carries.
+// Best-effort (see publish.ts): a string that is not a parseable
+// CID hashes as itself on both sides; only real CIDs canonicalize.
+export function canonicalCid(s) {
+  try {
+    return CID.parse(s).toV1().toString()
+  } catch {
+    return s
+  }
+}
+
 function imageCid(img) {
   const ref = img?.ref
   if (!ref) throw new Error('image ref is not a {$link} blob reference')
-  if (typeof ref.$link === 'string' && ref.$link) return ref.$link
+  if (typeof ref.$link === 'string' && ref.$link) return canonicalCid(ref.$link)
   const cid = cidObjectToString(ref)
-  if (cid) return cid
+  if (cid) return canonicalCid(cid)
   throw new Error('image ref is not a {$link} blob reference')
 }
 

@@ -463,10 +463,27 @@ export function createMediaCache({
   /**
    * H1 — delete every cached blob a recipe's `images` array references.
    * Returns the number of blobs removed.
+   *
+   * M8: `index` is the RecipeIndex — a blob still referenced by
+   * another indexed recipe (a sibling sharing the photo) is kept.
+   * Reference counts come from listImageRefs(), which still includes
+   * the departing recipe's own refs (its row is deleted after the
+   * purge), so a CID is deleted only when this recipe is its sole
+   * referrer (count 1). Without an index (unit tests) the old
+   * unconditional behavior stands.
    */
-  function purgeImages(did, images) {
+  function purgeImages(did, images, index) {
+    let counts = null
+    if (index) {
+      counts = new Map()
+      for (const { did: d, cid } of index.listImageRefs()) {
+        const key = `${d}/${cid}`
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+    }
     let n = 0
     for (const cid of imageCids(images)) {
+      if (counts && (counts.get(`${did}/${cid}`) ?? 0) > 1) continue
       if (deleteBlob(did, cid)) n++
     }
     return n

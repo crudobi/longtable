@@ -36,8 +36,9 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import sodium from 'libsodium-wrappers'
+import { CID } from 'multiformats/cid'
 import { Lexicons } from '@atproto/lexicon'
 import {
   verifyRepoCar,
@@ -197,14 +198,26 @@ function devicePublicKeyFromDid(deviceDid) {
 // uses no Longtable app/client/AppView code by design, and the two copies
 // must stay in sync — the same hash input on both sides). A bare string
 // ref, a missing ref, or any other shape is NOT a CID object.
-function cidObjectToString(ref) {
+// Exported for the L4 shared-vector test (appview/test/cid-vectors):
+// the verifier's predicate and the AppView's must agree on every
+// vector. Deliberately duplicated with appview/device-signature.mjs,
+// not imported: this verifier uses no AppView code by design.
+export function cidObjectToString(ref) {
   if (ref === null || typeof ref !== 'object') return null
   if (typeof ref.code !== 'number' || typeof ref.version !== 'number') return null
   if (ref.multihash == null || typeof ref.toString !== 'function') return null
   const s = ref.toString()
   if (typeof s !== 'string' || s.length === 0) return null
-  if (!/^b[a-z2-7]+$/.test(s) && !/^z[1-9A-HJ-NP-Za-km-z]+$/.test(s)) return null
-  return s
+  // N-A: re-derive the CID from its parts and accept only when the
+  // re-derived string equals the claimed one. A regex only checks the
+  // spelling — a duck-type forgery (right-shaped object, wrong digest)
+  // re-derives differently, and an out-of-range version/code throws
+  // instead of passing.
+  try {
+    return CID.create(ref.version, ref.code, ref.multihash).toString() === s ? s : null
+  } catch {
+    return null
+  }
 }
 
 // L-N4: every image ref must be a {$link} blob reference carrying a
@@ -214,12 +227,27 @@ function cidObjectToString(ref) {
 // verification failure, never as a crash: modeVerify wraps the signature
 // check (see below), so a malformed record FAILs the check instead of
 // aborting the audit.
+// L9: canonical CID form (v1 base32) — a v0 CID (`Qm...`) and its v1
+// spelling name the same blob and must hash identically. The signer
+// (publish.ts recordImageCids) canonicalizes the same way, so both
+// sides agree on the hash input regardless of which spelling a record
+// or CAR carries.
+// Best-effort (see publish.ts): a string that is not a parseable
+// CID hashes as itself on both sides; only real CIDs canonicalize.
+export function canonicalCid(s) {
+  try {
+    return CID.parse(s).toV1().toString()
+  } catch {
+    return s
+  }
+}
+
 function imageCid(img) {
   const ref = img?.ref
   if (!ref) throw new Error('image ref is not a {$link} blob reference')
-  if (typeof ref.$link === 'string' && ref.$link) return ref.$link
+  if (typeof ref.$link === 'string' && ref.$link) return canonicalCid(ref.$link)
   const cid = cidObjectToString(ref)
-  if (cid) return cid
+  if (cid) return canonicalCid(cid)
   throw new Error('image ref is not a {$link} blob reference')
 }
 
@@ -459,20 +487,25 @@ async function modeForgeSelftest(did, rkey) {
   return finish()
 }
 
-const [mode, did, rkey] = process.argv.slice(2)
-try {
-  let code
-  if (mode === 'verify') code = await modeVerify(did, rkey)
-  else if (mode === 'audit') code = await modeAudit(did)
-  else if (mode === 'forge-selftest') code = await modeForgeSelftest(did, rkey)
-  else if (mode === 'binding') code = await modeBinding(did, rkey)
-  else if (mode === 'record') code = await modeRecord(did, rkey)
-  else {
-    console.error('usage: verify-public.mjs <verify|audit|forge-selftest|binding|record> <did> [rkey]')
-    code = 2
+// L4: the CLI entry runs only when this file is executed directly,
+// so tests can import the verifier's pure helpers (cidObjectToString,
+// canonicalCid) without running the audit.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [mode, did, rkey] = process.argv.slice(2)
+  try {
+    let code
+    if (mode === 'verify') code = await modeVerify(did, rkey)
+    else if (mode === 'audit') code = await modeAudit(did)
+    else if (mode === 'forge-selftest') code = await modeForgeSelftest(did, rkey)
+    else if (mode === 'binding') code = await modeBinding(did, rkey)
+    else if (mode === 'record') code = await modeRecord(did, rkey)
+    else {
+      console.error('usage: verify-public.mjs <verify|audit|forge-selftest|binding|record> <did> [rkey]')
+      code = 2
+    }
+    process.exit(code)
+  } catch (e) {
+    console.error(`ERROR ${e?.stack || e}`)
+    process.exit(1)
   }
-  process.exit(code)
-} catch (e) {
-  console.error(`ERROR ${e?.stack || e}`)
-  process.exit(1)
 }

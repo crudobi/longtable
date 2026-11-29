@@ -34,6 +34,7 @@
  *   decision for a future release, not a silent rule change here.
  */
 import sodium from 'libsodium-wrappers'
+import { CID } from 'multiformats/cid'
 import {
   cryptoReady,
   signDetached,
@@ -211,7 +212,16 @@ export function recordImageCids(record: RecipeRecord): string[] {
     if (typeof link !== 'string' || !link) {
       throw new Error('image ref is not a {$link} blob reference')
     }
-    return link
+    // L9: canonical CID form (v1) — the verifiers canonicalize the
+    // same way, so a v0 $link and its v1 spelling hash identically.
+    // Best-effort: a $link that is not a parseable CID (test fixtures,
+    // foreign implementations) hashes as its raw string on both sides
+    // — canonicalization must never make the hash undefined.
+    try {
+      return CID.parse(link).toV1().toString()
+    } catch {
+      return link
+    }
   })
 }
 

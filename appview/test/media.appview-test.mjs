@@ -173,6 +173,28 @@ describe('media cache integrity + bounds (direct)', () => {
     expect(total).toBeLessThanOrEqual(300)
     fs.rmSync(dir, { recursive: true, force: true })
   })
+
+  it('purgeImages keeps a blob a sibling recipe still references (M8)', async () => {
+    const { dir, cache } = tmpCache({}, async () => okPng(PNG))
+    const primed = await cache.get(DID2, CID)
+    expect(primed).not.toBeNull()
+    const blobPath = path.join(dir, encodeURIComponent(DID2), CID)
+    const images = [{ ref: { $link: CID } }]
+    // Two indexed recipes reference the same blob: purging one keeps it.
+    const shared = { listImageRefs: () => [{ did: DID2, cid: CID }, { did: DID2, cid: CID }] }
+    expect(cache.purgeImages(DID2, images, shared)).toBe(0)
+    expect(fs.existsSync(blobPath)).toBe(true)
+    // The departing recipe is the sole referrer: the blob goes.
+    const sole = { listImageRefs: () => [{ did: DID2, cid: CID }] }
+    expect(cache.purgeImages(DID2, images, sole)).toBe(1)
+    expect(fs.existsSync(blobPath)).toBe(false)
+    // Without an index the old unconditional behavior stands.
+    await cache.get(DID2, CID)
+    expect(fs.existsSync(blobPath)).toBe(true)
+    expect(cache.purgeImages(DID2, images)).toBe(1)
+    expect(fs.existsSync(blobPath)).toBe(false)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
 })
 
 describe('media fetch timeout (S11)', () => {
