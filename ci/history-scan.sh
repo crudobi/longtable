@@ -54,8 +54,13 @@
 # The mirror is still the git repo for the --rev history pass above
 # (fetch + git grep, output class-only); the exclusion covers only
 # the file-level ops pass.
-# Reproduce: the ops invocation below carries both --exclude globs;
-# the standalone ops scan uses the same two globs (see ci/README.md).
+# EXCLUDED from the ops pass (2026-11-29, user decision, L3 rotation
+# cluster): $STATE/work/wt (CI build worktrees — proof-build outputs;
+# the debug bundle inlines the dev TURN credential at build time, so
+# a kept-after-red worktree would re-dirty the pass on every run.
+# The release gates remain the boundary for shipped artifacts.)
+# Reproduce: the ops invocation below carries all three --exclude globs;
+# the standalone ops scan uses the same three globs (see ci/README.md).
 # A missing baseline is NEVER silently re-established: deleting the
 # baseline plus introducing a leak would otherwise make the leak
 # "known" on the next run (S14).
@@ -265,6 +270,7 @@ ops_rc=0
   --exclude '*accounts.json' --exclude '*pds-data/*' \
   --exclude '*longtable-history-backup-20261015.bundle' \
   --exclude '*history-scan-mirror/*' \
+  --exclude '*longtable-ci/work/wt/*' \
   "$OPS_DIR" > "$OPS_SCAN_OUT" 2>&1 || ops_rc=$?
 [ "$ops_rc" = 2 ] && { echo "history-scan: ops scan config error; aborting" >&2; exit 2; }
 grep -E ':(secret|secret-binary)$' "$OPS_SCAN_OUT" | sort -u > "$TMP/ops_hitlines" || true

@@ -4,7 +4,8 @@
 //   author:   olga.test    / olga@test.local
 //   attacker: mallory.test / mallory@test.local
 // The password comes from LT_SEED_PASSWORD when set; otherwise a random
-// one is generated per run and printed ONCE (see the end of this file).
+// one is generated per run and printed only when an account is actually
+// created this run (see the end of this file).
 // There is deliberately no default password: this script is also the
 // documented way hub operators create their starter accounts, so a
 // shipped constant would be a published credential for every hub.
@@ -62,7 +63,7 @@ async function ensureAccount(spec) {
       password: PASSWORD,
     })
     console.log(`[seed] created ${spec.handle} -> ${res.data.did}`)
-    return { did: res.data.did, password: PASSWORD }
+    return { did: res.data.did, password: PASSWORD, created: true }
   } catch (createErr) {
     // Already exists (in this testnet lifetime): log in and reuse its
     // DID. Try this run's password first, then the stored one.
@@ -79,7 +80,7 @@ async function ensureAccount(spec) {
         // the accounts file. (Writing this run's fresh random here when
         // the stored password was the one that authenticated would poison
         // the file: the next run could then log in with neither.)
-        return { did: res.data.did, password: pw }
+        return { did: res.data.did, password: pw, created: false }
       } catch {
         /* try the next candidate */
       }
@@ -90,9 +91,11 @@ async function ensureAccount(spec) {
 }
 
 const accounts = {}
+let createdAny = false
 for (const spec of SPECS) {
-  const { did, password } = await ensureAccount(spec)
+  const { did, password, created } = await ensureAccount(spec)
   accounts[spec.key] = { handle: spec.handle, password, did }
+  createdAny = createdAny || created
 }
 
 await mkdir(dirname(ACCOUNTS_FILE), { recursive: true })
@@ -101,7 +104,12 @@ console.log(`[seed] wrote ${ACCOUNTS_FILE}`)
 for (const spec of SPECS) {
   console.log(`[seed] ${spec.key}: ${spec.handle} -> ${accounts[spec.key].did}`)
 }
-if (GENERATED) {
+// Print only when an account was actually created this run. The old
+// `if (GENERATED)` printed on every run — including idempotent re-runs
+// that only logged into existing accounts — so every seed invocation
+// re-printed the stored password into CI/fleet logs (90 ops-pass hits,
+// 2026-11-29). accounts.json remains the record of the password.
+if (GENERATED && createdAny) {
   console.log('[seed] ------------------------------------------------------------')
   console.log('[seed] Seed password(s) — shown once, store them now:')
   for (const spec of SPECS) {

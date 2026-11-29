@@ -544,6 +544,11 @@ audit of the secret holders:
   box-only) and `history-scan-mirror/` (the scan's own git mirror) —
   the file-level ops scan must never read either. The mirror still
   serves as the git repo for the --rev history pass.
+  Also excluded, by user decision 2026-11-29 (L3 rotation cluster):
+  `longtable-ci/work/wt/` (CI build worktrees — proof-build outputs;
+  the debug bundle inlines the dev TURN credential at build time, so
+  a kept-after-red worktree would re-dirty the pass on every run.
+  The release gates remain the boundary for shipped artifacts.)
 - **Mode audit:** every holder present must be 0600; a holder with
   wider mode is dirty (the D3 logs were 0644). A missing holder is
   logged and skipped, not a leak.
