@@ -13,6 +13,11 @@ import { collectExport, exportFileName, serializeExport } from '../backup/export
 import { shareOrDownloadFile } from '../backup/fileShare'
 import { friendlyError } from '../friendlyError'
 import { flushSecrets, secretKv } from '../secrets/secretStore'
+import {
+  loadLastBackup,
+  recordBackup,
+  type LastBackupRecord,
+} from '../backup/lastBackup'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
@@ -26,6 +31,13 @@ interface Props {
   onClose: () => void
   /** The cookbook changed (a restore landed) — refresh the list. */
   onRestored: () => void
+  /** How many recipes the cookbook holds now (U-L5): shown against
+   * the last backup, so the panel can say when new recipes arrived
+   * since it. */
+  recipeCount?: number
+  /** A backup was just created or restored — the app re-reads the
+   * last-backup record (banner state). */
+  onBackedUp?: () => void
 }
 
 /**
@@ -45,7 +57,7 @@ interface Props {
  * of one operation and is cleared afterwards; it is never stored, never
  * logged, and never leaves the device except inside the encrypted file.
  */
-export function BackupPanel({ identity, onClose, onRestored }: Props) {
+export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBackedUp }: Props) {
   const [createPass, setCreatePass] = useState('')
   const [createConfirm, setCreateConfirm] = useState('')
   const [restorePass, setRestorePass] = useState('')
@@ -64,6 +76,11 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
   const [result, setResult] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  // U-L5: when the last encrypted backup was made, if any. Loaded
+  // once per open; updated in place after a create/restore here.
+  const [lastBackup, setLastBackup] = useState<LastBackupRecord | null>(() =>
+    loadLastBackup(),
+  )
   const dialogRef = useRef<HTMLDivElement | null>(null)
   // After a successful restore the app is about to reload; Escape or a
   // backdrop click must not close the panel out from under the reload.
@@ -142,6 +159,8 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
       const plain = await collectBackup(getRepo(), secretKv, identity)
       const text = await createEncryptedBackup(plain, createPass)
       const how = await shareOrDownloadFile(backupFileName(plain.exportedAt), text)
+      setLastBackup(recordBackup(plain.recipes.length, plain.exportedAt))
+      onBackedUp?.()
       setResult(
         `Backup ${how === 'shared' ? 'shared' : 'downloaded'}: ${plain.recipes.length} recipe` +
           `${plain.recipes.length === 1 ? '' : 's'}, ${plain.friends.length} friend` +
@@ -210,6 +229,10 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           `${report.shares} shares${pubs}, and the vault from the backup made ${report.exportedAt.slice(0, 10)}.${dropped} ` +
           'Reloading the app to use the restored identity…',
       )
+      // The restored state came from the backup made at exportedAt —
+      // that is the last backup this device now holds.
+      setLastBackup(recordBackup(report.recipes, report.exportedAt))
+      onBackedUp?.()
       onRestored()
       // Force the reload now: the app is still running on the stale
       // in-memory identity (old key signing, channels torn down), and
@@ -253,6 +276,15 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
           there is no cloud copy. If the phone is lost, they are lost with
           it, unless you have a backup file. Make one now, keep it
           somewhere safe, and keep its passphrase somewhere separate.
+        </p>
+        <p className="muted" data-testid="last-backup-line">
+          {lastBackup
+            ? `Last backup: ${new Date(lastBackup.at).toLocaleDateString()} (${lastBackup.recipeCount} recipe${lastBackup.recipeCount === 1 ? '' : 's'}).`
+            : 'No backup yet on this device.'}
+          {lastBackup &&
+            recipeCount !== undefined &&
+            recipeCount > lastBackup.recipeCount &&
+            ` You've added ${recipeCount - lastBackup.recipeCount} recipe${recipeCount - lastBackup.recipeCount === 1 ? '' : 's'} since then — back up again so the new ones are safe too.`}
         </p>
 
         <h3>Export recipes (.json)</h3>

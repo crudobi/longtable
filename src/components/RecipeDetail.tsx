@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import type { Recipe, VisibilityTier } from '../types'
+import { peerCount } from '../p2p/share'
 
 interface Props {
   recipe: Recipe
@@ -23,6 +25,13 @@ interface Props {
    * alone never showed that the friends channel is still open.
    */
   friendsShareCount?: number
+  /**
+   * The P2P room this recipe is shared in (Wave 7, U-H3), if it has
+   * an active share. The detail view polls the live peer count, so a
+   * user sharing a recipe can tell whether anyone is connected.
+   * Absent = not shared by code; no indicator is shown.
+   */
+  sharedRoom?: string
 }
 
 function formatMinutes(min?: number): string {
@@ -39,8 +48,20 @@ export function RecipeDetail({
   onSetVisibility,
   onOpenPublishSettings,
   friendsShareCount = 0,
+  sharedRoom,
 }: Props) {
   const tier: VisibilityTier = recipe.visibility ?? 'private'
+  // U-H3: live peer count for the P2P share, same 2 s poll as the
+  // ShareModal. 0 with a room means the share is live but nobody has
+  // joined yet — "waiting", not "broken".
+  const [peers, setPeers] = useState(0)
+  useEffect(() => {
+    if (!sharedRoom) return
+    const update = () => setPeers(peerCount(sharedRoom))
+    update()
+    const t = setInterval(update, 2000)
+    return () => clearInterval(t)
+  }, [sharedRoom])
   return (
     <div className="view" data-testid="recipe-detail">
       <header className="app-header">
@@ -55,10 +76,12 @@ export function RecipeDetail({
             Delete
           </button>
           <button data-testid="share-recipe" onClick={onShare}>
-            Share
+            Share by code
+            <span className="btn-sub">A code anyone can use to get a copy</span>
           </button>
           <button data-testid="share-friends" onClick={onShareFriends}>
             Share with friends
+            <span className="btn-sub">Encrypted, only for friends you choose</span>
           </button>
         </div>
       </header>
@@ -84,6 +107,14 @@ export function RecipeDetail({
           {friendsShareCount === 1 ? 'friend' : 'friends'} — they keep
           receiving encrypted updates. Stop sharing it with a friend to
           end that copy.
+        </p>
+      )}
+
+      {sharedRoom && (
+        <p className="muted" data-testid="share-sync-status">
+          {peers === 0
+            ? 'Shared by code — waiting for your friend to join…'
+            : `Shared by code — ${peers} friend${peers === 1 ? '' : 's'} connected`}
         </p>
       )}
 
@@ -134,6 +165,31 @@ export function RecipeDetail({
           Cook <strong>{formatMinutes(recipe.cookMinutes)}</strong>
         </span>
       </div>
+
+      {recipe.description && (
+        <p className="detail-description" data-testid="recipe-description">
+          {recipe.description}
+        </p>
+      )}
+      {recipe.recipeYield && (
+        <p className="muted" data-testid="recipe-yield">
+          Yield: {recipe.recipeYield}
+        </p>
+      )}
+      {recipe.author && (
+        <p className="muted" data-testid="recipe-author">
+          By {recipe.author}
+        </p>
+      )}
+      {recipe.tags && recipe.tags.length > 0 && (
+        <p data-testid="recipe-tags">
+          {recipe.tags.map((t) => (
+            <span key={t} className="badge">
+              {t}
+            </span>
+          ))}
+        </p>
+      )}
 
       {recipe.photos.length > 0 && (
         <div className="photo-strip">

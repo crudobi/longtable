@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getRepo, isPersistenceDegraded, registerPagehideFlush } from './store/repo'
 import {
   createRecipe,
@@ -17,6 +17,7 @@ import {
   destroyAllShareProviders,
   leaveShare,
   loadShares,
+  getShare,
   onShareUpdate,
   rejoinShares,
   shareRecipe,
@@ -84,6 +85,15 @@ import {
 import { HubSettingsModal } from './components/HubSettingsModal'
 import { LocalApiSettingsModal } from './components/LocalApiSettingsModal'
 import { ConfirmDialog, LiveRegion } from './components/modalShell'
+import {
+  backupNudgeKind,
+  dismissNudge,
+  loadLastBackup,
+  loadNudgeDismissals,
+  type BackupNudgeDismissals,
+  type BackupNudgeKind,
+  type LastBackupRecord,
+} from './backup/lastBackup'
 import { createLocalApiHost, LocalApiError } from './localapi/host'
 import { setLocalApiHost, syncLocalApiServer } from './localapi/server'
 import {
@@ -198,6 +208,16 @@ export default function App() {
     danger: boolean
     run: () => void | Promise<void>
   } | null>(null)
+  // Wave 7 (U-H1 + U-L5): the last encrypted backup + which backup
+  // nudges the user has dismissed. The banner below fires after the
+  // first recipe, again after ~10, and again when recipes arrive
+  // after the last backup.
+  const [lastBackup, setLastBackup] = useState<LastBackupRecord | null>(() =>
+    loadLastBackup(),
+  )
+  const [nudgeDismissals, setNudgeDismissals] = useState<BackupNudgeDismissals>(() =>
+    loadNudgeDismissals(),
+  )
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const detailIdRef = useRef<string | null>(null)
 
@@ -974,6 +994,27 @@ export default function App() {
     await refresh()
   }, [refresh])
 
+  // Wave 7 (U-H1 + U-L5): which backup nudge, if any, the list view
+  // shows. Shares are re-read with every list refresh (share/stop/
+  // join all refresh), so the summaries are a sound invalidation key.
+  const nudge: BackupNudgeKind | null = backupNudgeKind(
+    summaries.length,
+    lastBackup,
+    nudgeDismissals,
+  )
+  const sharedRecipeIds = useMemo(
+    () => new Set(loadShares().map((s) => s.recipeId)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [summaries],
+  )
+  const dismissBackupNudge = (kind: BackupNudgeKind) => {
+    setNudgeDismissals(dismissNudge(kind, lastBackup?.at ?? null))
+  }
+  const refreshBackupState = useCallback(() => {
+    setLastBackup(loadLastBackup())
+    setNudgeDismissals(loadNudgeDismissals())
+  }, [])
+
   if (!ready) {
     return (
       <div className="app">
@@ -1146,6 +1187,37 @@ export default function App() {
           </div>
         </div>
       )}
+      {nudge && (
+        <div className="status" data-testid="backup-nudge">
+          <strong>
+            {nudge === 'first' && 'You have your first recipe — back it up now.'}
+            {nudge === 'ten' &&
+              `You have ${summaries.length} recipes and no backup yet.`}
+            {nudge === 'changed' &&
+              lastBackup &&
+              `You've added ${summaries.length - lastBackup.recipeCount} recipe${summaries.length - lastBackup.recipeCount === 1 ? '' : 's'} since your last backup on ${new Date(lastBackup.at).toLocaleDateString()}.`}
+          </strong>{' '}
+          {nudge === 'changed'
+            ? 'Back up again so the new ones are safe too.'
+            : 'If this phone is lost, your recipes go with it — there is no cloud copy.'}
+          <div className="modal-actions">
+            <button
+              className="primary"
+              data-testid="backup-nudge-open"
+              onClick={() => setBackupOpen(true)}
+            >
+              Open backup &amp; restore
+            </button>
+            <button
+              className="ghost"
+              data-testid="dismiss-backup-nudge"
+              onClick={() => dismissBackupNudge(nudge)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       {view.name === 'list' && (
         <RecipeList
           recipes={summaries}
@@ -1158,6 +1230,7 @@ export default function App() {
           onHubs={() => setHubsOpen(true)}
           onBackup={identity ? () => setBackupOpen(true) : undefined}
           onDeveloper={() => setDeveloperOpen(true)}
+          sharedRecipeIds={sharedRecipeIds}
         />
       )}
       {view.name === 'detail' && current && (
@@ -1171,6 +1244,7 @@ export default function App() {
           onSetVisibility={(r, tier) => void handleSetVisibility(view.id, r, tier)}
           onOpenPublishSettings={() => setPublishSettingsOpen(true)}
           friendsShareCount={(getRecipeKey(view.id)?.friends ?? []).length}
+          sharedRoom={getShare(view.id)?.room}
         />
       )}
       {view.name === 'new' && (
@@ -1190,6 +1264,10 @@ export default function App() {
             photos: current.photos,
             prepMinutes: current.prepMinutes,
             cookMinutes: current.cookMinutes,
+            description: current.description,
+            recipeYield: current.recipeYield,
+            tags: current.tags,
+            author: current.author,
           }}
           heading="Edit recipe"
           onSave={(input) => handleUpdate(view.id, input)}
@@ -1231,6 +1309,8 @@ export default function App() {
           identity={identity}
           onClose={() => setBackupOpen(false)}
           onRestored={() => void refresh()}
+          recipeCount={summaries.length}
+          onBackedUp={refreshBackupState}
         />
       )}
       {discoverOpen && (

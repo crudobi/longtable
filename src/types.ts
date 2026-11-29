@@ -4,9 +4,11 @@
  * Longest plausible prep/cook time, in minutes (Int L12, bounds half):
  * 10080 minutes is 7 days — room for multi-day ferments and slow
  * cooks, while 1e9 (or any absurd value) can never be stored. Values
- * above this are dropped by the store (cleanMinutesValue), rejected by
- * the importer validator (cleanMinutes), and dropped by the form's
- * parseMinutes. The fractional half was fixed by H-N3 (rounding).
+ * above this are dropped by the store (cleanMinutesValue) and the
+ * importer validator (cleanMinutes), and clamped to this by the form's
+ * parseMinutes (Wave 7, U-M8 — with an inline hint, so the user sees
+ * the cap instead of a silent drop). The fractional half was fixed by
+ * H-N3 (rounding).
  */
 export const MAX_RECIPE_MINUTES = 10080
 
@@ -89,12 +91,26 @@ export interface RecipeSummary {
    * instead of loading every full doc (the old N+1).
    */
   visibility?: VisibilityTier
+  /**
+   * Search text (Wave 7, U-M2): title + ingredients + steps, joined
+   * and capped (see buildSearchText in src/store/recipes.ts), so the
+   * list search matches ingredient and step words without loading
+   * every full doc. Absent on pre-fix entries until the startup
+   * reconcile backfills it; those entries still match by title.
+   */
+  searchText?: string
 }
 
 /** Shape of the dedicated Yjs index document (recipe list -> doc URLs). */
 export interface RecipeIndexDoc {
   recipes: Record<
     string,
-    { title: string; url: string; updatedAt: string; visibility?: VisibilityTier }
+    {
+      title: string
+      url: string
+      updatedAt: string
+      visibility?: VisibilityTier
+      searchText?: string
+    }
   >
 }

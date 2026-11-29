@@ -235,10 +235,10 @@ describe('Rel L4 / Int L12 minutes validation', () => {
     ).toBe(MAX_RECIPE_MINUTES)
   })
 
-  it('parseMinutes drops out-of-bounds values like any other invalid input', () => {
-    expect(parseMinutes('1000000000')).toBeUndefined()
+  it('parseMinutes clamps out-of-bounds values to the cap instead of dropping them (Wave 7, U-M8)', () => {
+    expect(parseMinutes('1000000000')).toBe(MAX_RECIPE_MINUTES)
     expect(parseMinutes(String(MAX_RECIPE_MINUTES))).toBe(MAX_RECIPE_MINUTES)
-    expect(parseMinutes(String(MAX_RECIPE_MINUTES + 1))).toBeUndefined()
+    expect(parseMinutes(String(MAX_RECIPE_MINUTES + 1))).toBe(MAX_RECIPE_MINUTES)
     expect(parseMinutes('12.5')).toBe(13)
     expect(parseMinutes('')).toBeUndefined()
     expect(parseMinutes('-3')).toBeUndefined()
@@ -267,6 +267,35 @@ describe('Int L10 part (b) list search + N+1', () => {
     ])
     expect(filterSummaries(all, 'soup').map((s) => s.title)).toEqual(['Tomato Soup'])
     expect(filterSummaries(all, 'zzz')).toEqual([])
+  })
+
+  it('filterSummaries matches ingredient and step words from the index search text (Wave 7, U-M2)', () => {
+    const all: RecipeSummary[] = [
+      {
+        id: 'id-0',
+        title: 'Soup',
+        url: 'yjs:id-0',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        searchText: 'Soup\n2 cups chickpeas\nSimmer gently.',
+      },
+      {
+        id: 'id-1',
+        title: 'Bread',
+        url: 'yjs:id-1',
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        searchText: 'Bread\nflour\nKnead the dough.',
+      },
+    ]
+    expect(filterSummaries(all, 'chickpeas').map((s) => s.title)).toEqual(['Soup'])
+    expect(filterSummaries(all, 'KNEAD').map((s) => s.title)).toEqual(['Bread'])
+    expect(filterSummaries(all, 'flour').map((s) => s.title)).toEqual(['Bread'])
+    // A summary with no search text (pre-fix entry) still matches by title only.
+    expect(
+      filterSummaries(
+        [{ id: 'id-2', title: 'Salad', url: 'yjs:id-2', updatedAt: '2026-01-03T00:00:00.000Z' }],
+        'lettuce',
+      ),
+    ).toEqual([])
   })
 
   it('the API list answers visibility from the index, not from a full doc read per row', async () => {

@@ -12,6 +12,39 @@
   --radius: 12px;
 }
 
+/* Wave 7 (U-M11, re-filed — genuinely still open on d6adad2: 0 hits
+ * for prefers-color-scheme / prefers-reduced-motion in src/): follow
+ * the system theme, and stop the motion for users who ask for it.
+ * Every color in the app comes from these variables, so the dark
+ * theme is one override block; --muted keeps >= 4.5:1 on the dark
+ * paper, and the hub "reachable" dot is re-tinted below. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --green: #7fb685;
+    --green-dark: #9ccba2;
+    --cream: #171a15;
+    --paper: #20241e;
+    --ink: #eef0e6;
+    --muted: #b3b8a6;
+    --line: #3a4034;
+    --danger: #e08a7a;
+  }
+  .hub-status-reachable {
+    color: #7fc787;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 * {
   box-sizing: border-box;
 }
@@ -53,6 +86,38 @@ body {
   flex-wrap: wrap;
   gap: 12px;
   padding: 8px 0 16px;
+}
+
+/* Wave 7 (U-M1): the list header used to be 8 controls in 3 wrapped
+ * rows (~25% of a phone screen before any content). Now two rows: the
+ * title + primary actions, and one horizontally scrollable row for the
+ * rest. Every action stays one tap away and visible — a hiding "More"
+ * menu would break the e2e proofs, which click these buttons
+ * directly. Scoped to the list header: the detail/form headers keep
+ * their single-row layout. */
+.app-header.list-header {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+  padding-bottom: 12px;
+}
+.header-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.header-more {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.header-more button {
+  white-space: nowrap;
 }
 
 .app-header h1 {
@@ -168,9 +233,23 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 12px;
   text-align: left;
   padding: 14px 16px;
+}
+
+.recipe-card-chip {
+  margin: 0;
+}
+
+/* One-line subtitle inside a button (U-M6: Share by code / Share
+ * with friends disambiguation). */
+.btn-sub {
+  display: block;
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: var(--muted);
 }
 
 .recipe-card-title {
@@ -288,12 +367,37 @@ section h2 {
 
 .field input[type='text'],
 .field input[type='url'],
+.field input[type='search'],
 .field input:not([type]) {
   width: 100%;
 }
 
+.field textarea {
+  width: 100%;
+  font: inherit;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--ink);
+  resize: vertical;
+}
+
+/* Per-row move/remove buttons (U-M7 reorder). */
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.row-actions .icon-btn:disabled {
+  opacity: 0.3;
+}
+
 input[type='text'],
 input[type='url'],
+input[type='search'],
 input:not([type]) {
   font: inherit;
   padding: 10px 12px;
@@ -595,6 +699,21 @@ ol.edit-list {
 
 .hub-list { list-style: none; padding: 0; }
 .hub-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
+
+/* Per-hub reachability dot (U-M12): reachability only, not health —
+ * any HTTP answer counts as reachable. */
+.hub-status-dot {
+  font-size: 0.8rem;
+}
+.hub-status-checking {
+  color: var(--muted);
+}
+.hub-status-reachable {
+  color: #2f7d32;
+}
+.hub-status-unreachable {
+  color: var(--danger);
+}
 
 /* Localhost API (developer settings) */
 .localapi-toggle-row {

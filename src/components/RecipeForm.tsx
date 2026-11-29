@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { filesToDataUrlsDetailed } from '../importers/photoImport'
 import type { UrlImportResult } from '../importers/urlImport'
 import { UrlImportDialog } from './UrlImportDialog'
+import { ConfirmDialog } from './modalShell'
 import { friendlyError } from '../friendlyError'
 import type { RecipeInput } from '../types'
 import { MAX_RECIPE_MINUTES } from '../types'
@@ -14,19 +15,34 @@ interface Props {
   onCancel: () => void
 }
 
-export function parseMinutes(raw: string): number | undefined {
+export interface ParsedMinutes {
+  value: number | undefined
+  /** True when the typed value was over the cap and clamped to it. */
+  clamped: boolean
+}
+
+/**
+ * Parse a minutes field (Wave 7, U-M8): whole minutes only (H-N3),
+ * and values over MAX_RECIPE_MINUTES (7 days) are CLAMPED to the cap
+ * with `clamped: true`, so the form can say so — the old code dropped
+ * them silently, and a user typing 1500 minutes got nothing with no
+ * explanation. Negative / non-numeric / empty still parse to
+ * undefined (no time), as before.
+ */
+export function parseMinutesDetail(raw: string): ParsedMinutes {
   const n = Number(raw)
-  // Whole minutes only (H-N3): a fractional value stored + signed here is
-  // served truncated by the AppView (asIntOrNull), so the served record
-  // never verifies and the published recipe is unopenable forever.
-  // Matches the validator's rounding (importers/contract.ts cleanMinutes).
-  // Int L12 (bounds half): above MAX_RECIPE_MINUTES (7 days) the value
-  // is dropped, like a negative or non-numeric one — no absurd minute
-  // count ever reaches the store. A dropped value saves as "no time",
-  // which the store already treats as harmless.
-  if (raw.trim() === '' || !Number.isFinite(n) || n < 0) return undefined
+  if (raw.trim() === '' || !Number.isFinite(n) || n < 0) {
+    return { value: undefined, clamped: false }
+  }
   const rounded = Math.round(n)
-  return rounded > MAX_RECIPE_MINUTES ? undefined : rounded
+  if (rounded > MAX_RECIPE_MINUTES) {
+    return { value: MAX_RECIPE_MINUTES, clamped: true }
+  }
+  return { value: rounded, clamped: false }
+}
+
+export function parseMinutes(raw: string): number | undefined {
+  return parseMinutesDetail(raw).value
 }
 
 export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
@@ -43,6 +59,56 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
   const [importWarnings, setImportWarnings] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  // Wave 7 (U-M7): the optional descriptive fields the store already
+  // keeps (importers record them) but the form never edited. Tags ride
+  // as one comma-separated line and are split on save.
+  const [description, setDescription] = useState(initial.description ?? '')
+  const [recipeYield, setRecipeYield] = useState(initial.recipeYield ?? '')
+  const [tagsText, setTagsText] = useState((initial.tags ?? []).join(', '))
+  const [author, setAuthor] = useState(initial.author ?? '')
+  // Wave 7 (U-M4): Cancel asks before discarding a dirty form.
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
+
+  const initialSnapshot = JSON.stringify({
+    title: initial.title,
+    ingredients: initial.ingredients,
+    steps: initial.steps,
+    photos: initial.photos,
+    prep: initial.prepMinutes?.toString() ?? '',
+    cook: initial.cookMinutes?.toString() ?? '',
+    description: initial.description ?? '',
+    recipeYield: initial.recipeYield ?? '',
+    tagsText: (initial.tags ?? []).join(', '),
+    author: initial.author ?? '',
+  })
+  const isDirty =
+    JSON.stringify({
+      title,
+      ingredients,
+      steps,
+      photos,
+      prep,
+      cook,
+      description,
+      recipeYield,
+      tagsText,
+      author,
+    }) !== initialSnapshot
+
+  const moveItem = (
+    list: string[],
+    setList: (xs: string[]) => void,
+    i: number,
+    dir: -1 | 1,
+  ) => {
+    const j = i + dir
+    if (j < 0 || j >= list.length) return
+    const next = [...list]
+    const tmp = next[i]!
+    next[i] = next[j]!
+    next[j] = tmp
+    setList(next)
+  }
 
   const addIngredient = () => {
     const v = ingredientDraft.trim()
@@ -110,13 +176,24 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
     setSaving(true)
     setSaveError(null)
     try {
+      const tags = tagsText
+        .split(',')
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0)
       await onSave({
         title: title.trim(),
         ingredients,
         steps,
         photos,
-        prepMinutes: parseMinutes(prep),
-        cookMinutes: parseMinutes(cook),
+        prepMinutes: parseMinutesDetail(prep).value,
+        cookMinutes: parseMinutesDetail(cook).value,
+        // The optional fields ride through as explicit keys (even
+        // when undefined): an edit that clears one clears it in the
+        // store, instead of leaving the old value behind.
+        description: description.trim() || undefined,
+        recipeYield: recipeYield.trim() || undefined,
+        tags: tags.length > 0 ? tags : undefined,
+        author: author.trim() || undefined,
       })
     } catch (e) {
       setSaveError(friendlyError(e))
@@ -125,10 +202,21 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
     }
   }
 
+  // U-M8: show the clamp where the user typed it, while they type.
+  const prepClamped = parseMinutesDetail(prep).clamped
+  const cookClamped = parseMinutesDetail(cook).clamped
+
   return (
     <div className="view" data-testid="recipe-form">
       <header className="app-header">
-        <button className="ghost" onClick={onCancel}>
+        <button
+          className="ghost"
+          data-testid="cancel-recipe"
+          onClick={() => {
+            if (isDirty) setCancelConfirmOpen(true)
+            else onCancel()
+          }}
+        >
           ‹ Cancel
         </button>
         <h1 className="header-title">{heading}</h1>
@@ -141,6 +229,20 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
           {saving ? 'Saving…' : 'Save'}
         </button>
       </header>
+
+      {cancelConfirmOpen && (
+        <ConfirmDialog
+          title="Discard this recipe?"
+          message="Your unsaved changes will be lost."
+          confirmLabel="Discard changes"
+          danger
+          onConfirm={() => {
+            setCancelConfirmOpen(false)
+            onCancel()
+          }}
+          onCancel={() => setCancelConfirmOpen(false)}
+        />
+      )}
 
       {saveError && (
         <p className="status error" data-testid="form-save-error">
@@ -192,6 +294,11 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
           />
         </label>
       </div>
+      {(prepClamped || cookClamped) && (
+        <p className="muted" data-testid="minutes-clamped-hint">
+          Over 7 days — saved as 7 days (the longest the app stores).
+        </p>
+      )}
 
       <div className="field">
         <span>Ingredients</span>
@@ -199,13 +306,31 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
           {ingredients.map((ing, i) => (
             <li key={i}>
               <span>{ing}</span>
-              <button
-                className="icon-btn"
-                aria-label={`Remove ingredient ${i + 1}`}
-                onClick={() => setIngredients((xs) => xs.filter((_, j) => j !== i))}
-              >
-                ×
-              </button>
+              <span className="row-actions">
+                <button
+                  className="icon-btn"
+                  aria-label={`Move ingredient ${i + 1} up`}
+                  disabled={i === 0}
+                  onClick={() => moveItem(ingredients, setIngredients, i, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  className="icon-btn"
+                  aria-label={`Move ingredient ${i + 1} down`}
+                  disabled={i === ingredients.length - 1}
+                  onClick={() => moveItem(ingredients, setIngredients, i, 1)}
+                >
+                  ↓
+                </button>
+                <button
+                  className="icon-btn"
+                  aria-label={`Remove ingredient ${i + 1}`}
+                  onClick={() => setIngredients((xs) => xs.filter((_, j) => j !== i))}
+                >
+                  ×
+                </button>
+              </span>
             </li>
           ))}
         </ul>
@@ -231,13 +356,31 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
           {steps.map((step, i) => (
             <li key={i}>
               <span>{step}</span>
-              <button
-                className="icon-btn"
-                aria-label={`Remove step ${i + 1}`}
-                onClick={() => setSteps((xs) => xs.filter((_, j) => j !== i))}
-              >
-                ×
-              </button>
+              <span className="row-actions">
+                <button
+                  className="icon-btn"
+                  aria-label={`Move step ${i + 1} up`}
+                  disabled={i === 0}
+                  onClick={() => moveItem(steps, setSteps, i, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  className="icon-btn"
+                  aria-label={`Move step ${i + 1} down`}
+                  disabled={i === steps.length - 1}
+                  onClick={() => moveItem(steps, setSteps, i, 1)}
+                >
+                  ↓
+                </button>
+                <button
+                  className="icon-btn"
+                  aria-label={`Remove step ${i + 1}`}
+                  onClick={() => setSteps((xs) => xs.filter((_, j) => j !== i))}
+                >
+                  ×
+                </button>
+              </span>
             </li>
           ))}
         </ol>
@@ -255,6 +398,49 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
             Add
           </button>
         </div>
+      </div>
+
+      <div className="field">
+        <span>About this recipe (optional)</span>
+        <label className="field">
+          <span>Description</span>
+          <textarea
+            data-testid="field-description"
+            rows={3}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="What is this dish?"
+          />
+        </label>
+        <div className="field-row">
+          <label className="field">
+            <span>Yield / servings</span>
+            <input
+              data-testid="field-yield"
+              value={recipeYield}
+              onChange={(e) => setRecipeYield(e.target.value)}
+              placeholder="e.g. 4 servings"
+            />
+          </label>
+          <label className="field">
+            <span>Author</span>
+            <input
+              data-testid="field-author"
+              value={author}
+              onChange={(e) => setAuthor(e.target.value)}
+              placeholder="e.g. Grandma"
+            />
+          </label>
+        </div>
+        <label className="field">
+          <span>Tags (comma-separated)</span>
+          <input
+            data-testid="field-tags"
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+            placeholder="e.g. soup, winter, quick"
+          />
+        </label>
       </div>
 
       <div className="field">

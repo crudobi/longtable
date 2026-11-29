@@ -58,6 +58,32 @@ interface IndexEntry {
    * 'friends-only' are ever written; 'private' is the absence.
    */
   visibility?: VisibilityTier
+  /**
+   * Search text (Wave 7, U-M2): title + ingredients + steps, capped
+   * — see buildSearchText. Absent on pre-fix entries until the
+   * startup reconcile backfills it.
+   */
+  searchText?: string
+}
+
+/**
+ * Search text for the index (Wave 7, U-M2): the title plus every
+ * ingredient and step, so the list search matches more than the
+ * title. Capped — ingredients/steps are already capped per item by
+ * RECIPE_LIMITS, but a 500-item recipe would still bloat the index,
+ * so the joined text is cut at SEARCH_TEXT_MAX_CHARS (the title
+ * comes first, so it always survives the cut).
+ */
+export const SEARCH_TEXT_MAX_CHARS = 8192
+
+export function buildSearchText(input: {
+  title: string
+  ingredients: string[]
+  steps: string[]
+}): string {
+  return [input.title, ...input.ingredients, ...input.steps]
+    .join('\n')
+    .slice(0, SEARCH_TEXT_MAX_CHARS)
 }
 
 function nowIso(): string {
@@ -272,6 +298,9 @@ function entryMap(entry: IndexEntry): Y.Map<unknown> {
   if (entry.visibility === 'public' || entry.visibility === 'friends-only') {
     m.set('visibility', entry.visibility)
   }
+  if (entry.searchText) {
+    m.set('searchText', entry.searchText)
+  }
   return m
 }
 
@@ -291,7 +320,12 @@ function entryMap(entry: IndexEntry): Y.Map<unknown> {
 function updateIndexEntry(
   indexDoc: Y.Doc,
   id: string,
-  update: { title?: string; visibility?: VisibilityTier | null; updatedAt: string },
+  update: {
+    title?: string
+    visibility?: VisibilityTier | null
+    updatedAt: string
+    searchText?: string
+  },
   fallback: IndexEntry,
 ): void {
   indexDoc.transact(() => {
@@ -308,6 +342,9 @@ function updateIndexEntry(
           raw.set('visibility', update.visibility)
         }
       }
+      if (update.searchText !== undefined && raw.get('searchText') !== update.searchText) {
+        raw.set('searchText', update.searchText)
+      }
       if (raw.get('updatedAt') !== update.updatedAt) {
         raw.set('updatedAt', update.updatedAt)
       }
@@ -322,6 +359,7 @@ function updateIndexEntry(
         ...(update.visibility !== undefined && update.visibility !== null
           ? { visibility: update.visibility }
           : {}),
+        ...(update.searchText !== undefined ? { searchText: update.searchText } : {}),
       }),
     )
   })
@@ -370,6 +408,9 @@ function snapshotIndex(doc: Y.Doc): RecipeIndexDoc {
           updatedAt: e.updatedAt,
           ...(e.visibility === 'public' || e.visibility === 'friends-only'
             ? { visibility: e.visibility }
+            : {}),
+          ...(typeof e.searchText === 'string' && e.searchText
+            ? { searchText: e.searchText }
             : {}),
         }
         return
@@ -447,7 +488,13 @@ export async function createRecipe(
   // If the document write itself throws, the index entry is rolled
   // back here so no dangling entry survives even without a restart.
   const url = docUrl(id)
-  const summary: RecipeSummary = { id, title: input.title, url, updatedAt }
+  const summary: RecipeSummary = {
+    id,
+    title: input.title,
+    url,
+    updatedAt,
+    searchText: buildSearchText(input),
+  }
   const indexDoc = await getOrCreateDoc(repo, INDEX_GUID)
   indexDoc.transact(() => {
     indexDoc.getMap(INDEX_MAP).set(
@@ -459,6 +506,7 @@ export async function createRecipe(
         ...(input.visibility === 'public' || input.visibility === 'friends-only'
           ? { visibility: input.visibility }
           : {}),
+        searchText: buildSearchText(input),
       }),
     )
   })
@@ -654,7 +702,13 @@ export async function restoreRecipe(
     else map.delete('sourceUrl')
   })
   const url = docUrl(id)
-  const summary: RecipeSummary = { id, title: input.title, url, updatedAt }
+  const summary: RecipeSummary = {
+    id,
+    title: input.title,
+    url,
+    updatedAt,
+    searchText: buildSearchText(input),
+  }
   const indexDoc = await getOrCreateDoc(repo, INDEX_GUID)
   indexDoc.transact(() => {
     indexDoc.getMap(INDEX_MAP).set(
@@ -666,6 +720,7 @@ export async function restoreRecipe(
         ...(input.visibility === 'public' || input.visibility === 'friends-only'
           ? { visibility: input.visibility }
           : {}),
+        searchText: buildSearchText(input),
       }),
     )
   })
@@ -710,21 +765,27 @@ export async function listRecipes(index: IndexHandle): Promise<RecipeSummary[]> 
       url: entry.url,
       updatedAt: entry.updatedAt,
       ...(entry.visibility ? { visibility: entry.visibility } : {}),
+      ...(entry.searchText ? { searchText: entry.searchText } : {}),
     }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
 /**
  * Filter already-loaded list summaries by a free-text query (Int L10
- * part (b): the UI list search). Matches the title only — summaries
- * carry no ingredients or steps, and loading every full doc to match
- * them would reintroduce the N+1 this wave removes. Case-insensitive
+ * part (b): the UI list search). Matches the title AND the index
+ * search text (Wave 7, U-M2: ingredients + steps, stamped in the
+ * index at create/update and backfilled by the startup reconcile) —
+ * summaries still carry no full docs, so no N+1. Case-insensitive
  * substring; an empty query returns the list unchanged.
  */
 export function filterSummaries(summaries: RecipeSummary[], query: string): RecipeSummary[] {
   const q = query.trim().toLowerCase()
   if (!q) return summaries
-  return summaries.filter((s) => s.title.toLowerCase().includes(q))
+  return summaries.filter(
+    (s) =>
+      s.title.toLowerCase().includes(q) ||
+      (s.searchText ? s.searchText.toLowerCase().includes(q) : false),
+  )
 }
 
 /** Load a full recipe document by its `yjs:` URL. Returns a plain object. */
@@ -798,6 +859,9 @@ export async function updateRecipe(
 
   const doc = await getOrCreateDoc(repo, guidFromUrl(entry.url) ?? id)
   let updatedAt = nowIso()
+  // Wave 7 (U-M2): rebuilt from the patched doc below, so a rename or
+  // reworded step updates the index search text without a second read.
+  let searchText = ''
   doc.transact(() => {
     const map = doc.getMap(RECIPE_MAP)
     // M22: updatedAt doubles as the lost-update version token, so it
@@ -876,6 +940,11 @@ export async function updateRecipe(
       }
     }
     map.set('updatedAt', updatedAt)
+    searchText = buildSearchText({
+      title: typeof map.get('title') === 'string' ? (map.get('title') as string) : '',
+      ingredients: toStringArray(map.get('ingredients')),
+      steps: toStringArray(map.get('steps')),
+    })
   })
   const indexDoc = await getOrCreateDoc(repo, INDEX_GUID)
   // Rel L2: per-field index update — only the title (when renamed),
@@ -896,6 +965,7 @@ export async function updateRecipe(
           }
         : {}),
       updatedAt,
+      ...(searchText ? { searchText } : {}),
     },
     entry,
   )
@@ -1032,6 +1102,23 @@ export async function reconcileIndexOrphans(
                 live.get('updatedAt') !== recipe.updatedAt
               ) {
                 live.set('updatedAt', recipe.updatedAt)
+              }
+            }
+          })
+        }
+        // Wave 7 (U-M2): backfill the index search text from the doc
+        // this pass already reads. Entries written before search text
+        // existed (and guest-joined shares, registered without reading
+        // the doc) carry none, so an ingredient word would find nothing
+        // until their next edit. Only touch the field when it differs.
+        const wantSearch = buildSearchText(recipe)
+        if (entry.searchText !== wantSearch) {
+          touched = true
+          indexDoc.transact(() => {
+            const live = map.get(id)
+            if (live instanceof Y.Map) {
+              if (live.get('searchText') !== wantSearch) {
+                live.set('searchText', wantSearch)
               }
             }
           })
