@@ -179,20 +179,29 @@ take_lock() {
 # reads to EOF; its exit code is the verdict.
 port_listening() { ss -ltn 2>/dev/null | grep ":$1 " > /dev/null; }
 
-# Orphan guard (5a75d1b shape, generalized to AppView in Wave 8): a
+# Orphan guard (5a75d1b shape, generalized to AppView in Wave 8, to
+# TURN (UDP) + TLS proxies in the orphan-reclaim generalization): a
 # previous run's server can outlive its tmux session, leaving its port
 # up with no session to kill. A bare "already up" (or a kill-session
 # that no-ops) would then trust the orphan and skip the restart,
 # leaving stale code serving. After any kill, verify the port actually
 # went down; reclaim it with fuser if not; fail closed if it will not
-# die. A no-op when the port is already down.
-reclaim_orphan_port() { # port
-  local port="$1" j
-  for j in $(seq 1 20); do port_listening "$port" || return 0; sleep 0.5; done
-  say "reclaim: :$port up but its session is gone (orphan) — reclaiming"
-  fuser -k "$port/tcp" 2>/dev/null || true
-  for j in $(seq 1 20); do port_listening "$port" || return 0; sleep 0.5; done
-  say "ERROR: orphan on :$port would not die" >&2
+# die. A no-op when the port is already down. Second arg is the
+# protocol, tcp (default) or udp — TURN binds both, so its reclaim
+# calls this twice, once per protocol.
+reclaim_orphan_port() { # port [tcp|udp]
+  local port="$1" proto="${2:-tcp}" j
+  case "$proto" in
+    tcp|udp) ;;
+    *) say "ERROR: reclaim_orphan_port: bad proto '$proto'" >&2; return 1 ;;
+  esac
+  local up
+  if [ "$proto" = "udp" ]; then up=udp_listening; else up=port_listening; fi
+  for j in $(seq 1 20); do "$up" "$port" || return 0; sleep 0.5; done
+  say "reclaim: :$port/$proto up but its session is gone (orphan) — reclaiming"
+  fuser -k "$port/$proto" 2>/dev/null || true
+  for j in $(seq 1 20); do "$up" "$port" || return 0; sleep 0.5; done
+  say "ERROR: orphan on :$port/$proto would not die" >&2
   return 1
 }
 udp_listening()  { ss -lun 2>/dev/null | grep ":$1 " > /dev/null; }
@@ -284,8 +293,36 @@ ensure_signaling() {
   say "ERROR: signaling did not start" >&2; return 1
 }
 
+# Test-rig TURN port (named so the orphan logic is testable on a scratch
+# port: TURN_PORT=3499 exercises the same ensure_turn path).
+TURN_PORT="${TURN_PORT:-3478}"
+
 ensure_turn() {
-  if udp_listening 3478; then say "turn: already up"; return 0; fi
+  # Probe: UDP :$TURN_PORT listening (coturn binds TCP too, so check
+  # both) AND tmux session lt-turn present. "Orphan" for TURN means the
+  # port is up with no session AND a process owned by this user holds
+  # it (fuser sees only same-user sockets) — a rig turnserver that
+  # outlived its session. A port held by another user is FOREIGN, never
+  # an orphan: the system coturn (pid 1715, /etc/turnserver.conf,
+  # default :3478, since Oct17) holds :3478 and must never be killed.
+  # Foreign → loud warning, rig TURN unavailable, continue WITHOUT
+  # trusting it as "already up": the suite has passed for weeks with no
+  # rig TURN, so failing closed here would manufacture a red; resolving
+  # the port conflict (stop the foreign turnserver or move the rig port)
+  # is a separate decision, recorded in PROGRESS.md.
+  if udp_listening "$TURN_PORT" || port_listening "$TURN_PORT"; then
+    if tmux has-session -t lt-turn 2>/dev/null; then say "turn: already up"; return 0; fi
+    if fuser "$TURN_PORT/tcp" "$TURN_PORT/udp" >/dev/null 2>&1; then
+      say "turn: port up but session gone (orphan) — reclaiming :$TURN_PORT"
+      reclaim_orphan_port "$TURN_PORT" tcp || return 1
+      reclaim_orphan_port "$TURN_PORT" udp || return 1
+    else
+      local rig_pid="none"
+      [ -f "$TURN_PID" ] && rig_pid="$(cat "$TURN_PID" 2>/dev/null || echo none)"
+      say "turn: WARNING: :$TURN_PORT is held by a non-rig turnserver (rig pidfile: $rig_pid) — rig TURN unavailable, continuing without it. NOT reclaimed and NOT trusted as already up."
+      return 0
+    fi
+  fi
   say "turn: starting (tmux lt-turn)"
   # Regenerate the config on every start so a password rotation takes
   # effect simply by restarting coturn. (Packaged hubs generate their
@@ -296,7 +333,7 @@ ensure_turn() {
   fi
   mkdir -p "$(dirname "$TURN_CONF")"
   {
-    printf 'listening-port=3478\n'
+    printf 'listening-port=%s\n' "$TURN_PORT"
     printf 'listening-ip=0.0.0.0\n'
     printf 'relay-ip=%s\n' "$HOST_LAN_IP"
     printf 'external-ip=%s\n' "$HOST_LAN_IP"
@@ -335,7 +372,7 @@ ensure_turn() {
   # permission error for this user and is slow to bind.
   tmux_fresh lt-turn "turnserver -c $TURN_CONF --pidfile=$TURN_PID"
   local i
-  for i in $(seq 1 30); do udp_listening 3478 && return 0; sleep 2; done
+  for i in $(seq 1 30); do udp_listening "$TURN_PORT" && return 0; sleep 2; done
   say "ERROR: turnserver did not start" >&2; return 1
 }
 
@@ -369,9 +406,20 @@ ensure_testnet() {
   (cd "$TESTNET_DIR" && npm run seed --silent) || { say "ERROR: testnet seed failed" >&2; return 1; }
   [ -f "$ACCOUNTS_FILE" ] || { say "ERROR: seed did not write $ACCOUNTS_FILE" >&2; return 1; }
   # TLS proxy in front of the PDS (emulator reaches it at 10.0.2.2:2584).
+  # Probe: describeServer answers through :2584 AND tmux session
+  # lt-tls-pds present. "Orphan" for this proxy means it answers with
+  # no session (the Nov13 proxy answered fine for 16 days with no
+  # session to kill) — reclaim it and start a managed one. Same shape
+  # as the tls-appview block below (Wave 8).
   if curl -skf --max-time 3 https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
-    say "tls-pds proxy: already up"
-  else
+    if tmux has-session -t lt-tls-pds 2>/dev/null; then
+      say "tls-pds proxy: already up"
+    else
+      say "tls-pds proxy: port up but session gone (orphan) — reclaiming :2584"
+      reclaim_orphan_port 2584 || return 1
+    fi
+  fi
+  if ! curl -skf --max-time 3 https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
     say "tls-pds proxy: starting (tmux lt-tls-pds)"
     tmux kill-session -t lt-tls-pds 2>/dev/null || true
     # Same cold-start shape as signaling: tls-proxy.mjs derives its
@@ -405,14 +453,29 @@ ensure_appview() {
       tmux kill-session -t lt-appview 2>/dev/null || true
       reclaim_orphan_port 3210 || return 1
     elif [ "$fingerprint" = "unknown" ]; then
-      say "appview: already up (fingerprint unavailable — cannot check for appview/ changes)"
+      # Probe: /health answers AND tmux session lt-appview present.
+      # "Orphan" for the AppView means /health answers with no session
+      # (an orphan answers /health exactly like a managed one — the
+      # signaling orphan proved that). Reclaim :3210 and fall through
+      # to the start block below, which starts a managed session.
+      if tmux has-session -t lt-appview 2>/dev/null; then
+        say "appview: already up (fingerprint unavailable — cannot check for appview/ changes)"
+      else
+        say "appview: port up but session gone (orphan) — reclaiming :3210"
+        reclaim_orphan_port 3210 || return 1
+      fi
     elif [ -f "$APPVIEW_FINGERPRINT_FILE" ] && [ "$(cat "$APPVIEW_FINGERPRINT_FILE")" != "$fingerprint" ]; then
       say "appview: appview/ changed since last start — bouncing appview + tls-appview proxy so the running code tracks main"
       tmux kill-session -t lt-appview 2>/dev/null || true
       tmux kill-session -t lt-tls-appview 2>/dev/null || true
       reclaim_orphan_port 3210 || return 1
     else
-      say "appview: already up"
+      if tmux has-session -t lt-appview 2>/dev/null; then
+        say "appview: already up"
+      else
+        say "appview: port up but session gone (orphan) — reclaiming :3210"
+        reclaim_orphan_port 3210 || return 1
+      fi
     fi
   fi
   if ! curl -sf --max-time 3 http://localhost:3210/health > /dev/null 2>&1; then
