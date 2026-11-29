@@ -43,10 +43,41 @@ Do **not** install the APK if the check fails, or if the sidecar is
 missing. Re-download both files and check again; if it still fails,
 do not install that copy.
 
-On Android you can run this in a terminal app (for example Termux),
-or check the hash on a computer before copying the APK to the phone.
-Either way, check in the same folder as the APK — the sidecar names
-the APK by its plain filename.
+### On the phone alone, with Termux (no computer needed)
+
+Android file managers cannot check a hash, so the in-phone path is a
+terminal app. Termux is free, needs no root, and ships `sha256sum`
+out of the box:
+
+1. Install **Termux** from F-Droid (f-droid.org — the Play Store
+   build is unmaintained; do not use it).
+2. Open Termux and give it access to your files, once:
+   ```sh
+   termux-setup-storage
+   ```
+   Tap **Allow** when Android asks. This links `~/storage/downloads`
+   to your Downloads folder.
+3. Download **both** files — the APK and its `.sha256` sidecar —
+   with your browser, into Downloads.
+4. In Termux, check them in that same folder:
+   ```sh
+   cd ~/storage/downloads
+   sha256sum -c longtable-release.apk.sha256
+   ```
+   You want exactly `longtable-release.apk: OK`. If it says
+   `FAILED` or the sidecar is missing, do not install — re-download
+   both files and check again.
+5. Only then tap the APK in your Files app to install it (steps 3–4
+   below still apply).
+
+### On a computer instead
+
+Download both files to one folder on the computer and run the same
+command there (`sha256sum -c longtable-release.apk.sha256` on Linux
+or macOS; on Windows, `Get-FileHash` in PowerShell and compare by
+eye with the sidecar). Copy the APK to the phone only after the
+check says `OK` — check in the same folder as the APK, since the
+sidecar names the APK by its plain filename.
 
 Optional, if you know how: the APK is signed with the project's
 upload key. `apksigner verify --print-certs` on the APK prints its

@@ -187,7 +187,9 @@ async function main() {
     // ---- A creates the manual offer ---------------------------------
     await openFriends(A)
     await setName(A, 'Olga')
-    await (await A.$('[data-testid="manual-offer-create"]')).click()
+    // Wave 7 (U-M5): the manual section starts with a role choice —
+    // the offer half only appears after "I start the pairing".
+    await (await A.$('[data-testid="manual-role-offer"]')).click()
     const offer = await readTextarea(A, 'manual-offer-text')
     step('manual: offer blob created', !!offer)
     if (!offer) throw new Error('offer blob never populated')
@@ -206,6 +208,9 @@ async function main() {
     // ---- B answers the offer ----------------------------------------
     await openFriends(B)
     await setName(B, 'Fay')
+    // Wave 7 (U-M5): the answer half only appears after "I'm answering
+    // a friend".
+    await (await B.$('[data-testid="manual-role-answer"]')).click()
     await setTextarea(B, 'manual-offer-input', offer)
     await (await B.$('[data-testid="manual-answer-create"]')).click()
     const answer = await readTextarea(B, 'manual-answer-text')

@@ -19,7 +19,10 @@ is the policy text, not the hosted URL.
   account and no server.
 - **No accounts for local use.** The app never asks for an email, a
   phone number, or a password to cook. An identity (a device keypair)
-  is created on the device only when you pair with friends or publish.
+  is created on the device on first launch — the app mints it before
+  anything else, so the cookbook has an owner from the start — and it
+  stays on the device. Pairing and publishing share that same identity;
+  they do not create a new one.
 - **No analytics, no ads, no trackers.** The app has no analytics SDK,
   no advertising SDK, no crash reporting, and no update check. It
   contacts the network only for things you asked for. This is audited,

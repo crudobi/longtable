@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   addHub,
   getActiveHub,
   listHubs,
+  parseHubInviteLink,
   removeHub,
   setActiveHub,
   type HubConfig,
@@ -36,8 +37,41 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
   const [turnPass, setTurnPass] = useState('')
   const [appview, setAppview] = useState('')
   const [pds, setPds] = useState('')
+  const [inviteLink, setInviteLink] = useState('')
+  // Per-hub reachability (Wave 7, U-M12) — see probeHub below.
+  const [reachability, setReachability] = useState<Record<string, 'checking' | 'reachable' | 'unreachable'>>({})
   const dialogRef = useRef<HTMLDivElement | null>(null)
   useModalBehavior(dialogRef, onClose)
+
+  /**
+   * Probe one hub's AppView base URL with a no-cors fetch — any HTTP
+   * answer (even a 404) resolves, so this is reachability, not a
+   * health check. A hub that answers is 'reachable'; anything else
+   * is 'unreachable'.
+   */
+  const probeHub = useCallback((hub: HubConfig) => {
+    void (async () => {
+      let state: 'reachable' | 'unreachable' = 'unreachable'
+      try {
+        await fetch(hub.appviewUrl, {
+          mode: 'no-cors',
+          signal: AbortSignal.timeout(5000),
+        })
+        state = 'reachable'
+      } catch {
+        state = 'unreachable'
+      }
+      setReachability((prev) => ({ ...prev, [hub.id]: state }))
+    })()
+  }, [])
+
+  useEffect(() => {
+    const hubs = listHubs()
+    setReachability(Object.fromEntries(hubs.map((h) => [h.id, 'checking' as const])))
+    hubs.forEach(probeHub)
+    // Probe once on open; a hub added below is probed by its add path.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const refresh = () => {
     setHubs(listHubs())
@@ -94,6 +128,21 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
       onChanged?.()
       // Adding a hub the user just typed usually means "use this one".
       activate(hub.id)
+      probeHub(hub)
+    } catch (e) {
+      setError(friendlyError(e))
+    }
+  }
+
+  const addFromLink = () => {
+    try {
+      const hub = addHub(parseHubInviteLink(inviteLink))
+      setInviteLink('')
+      setError('')
+      refresh()
+      onChanged?.()
+      activate(hub.id)
+      probeHub(hub)
     } catch (e) {
       setError(friendlyError(e))
     }
@@ -125,6 +174,19 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
                 <strong>{h.name}</strong>
                 {h.id === activeId && <span data-testid="hub-active-badge"> · active</span>}
                 <br />
+                <span
+                  className={`hub-status-dot hub-status-${reachability[h.id] ?? 'checking'}`}
+                  data-testid={`hub-status-${h.id}`}
+                  title={
+                    reachability[h.id] === 'reachable'
+                      ? 'Reachable — this device could reach the hub just now'
+                      : reachability[h.id] === 'unreachable'
+                        ? 'Unreachable — this device could not reach the hub just now'
+                        : 'Checking whether the hub answers…'
+                  }
+                >
+                  ●
+                </span>{' '}
                 <span className="muted">{h.signalingUrl}</span>
               </div>
               <div className="modal-actions">
@@ -145,6 +207,32 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
             </li>
           ))}
         </ul>
+
+        <h3>Add a hub from an invite link</h3>
+        <p className="muted">
+          A hub operator can send you one link carrying everything — name,
+          signaling, TURN, discovery, and publishing addresses — instead
+          of six fields to type by hand. Paste it here.
+        </p>
+        <label className="field-label" htmlFor="hub-invite-link">Hub invite link</label>
+        <input
+          id="hub-invite-link"
+          type="url"
+          placeholder="longtable://hub?name=…&signaling=wss://…&appview=https://…&pds=https://…"
+          data-testid="field-hub-invite-link"
+          value={inviteLink}
+          onChange={(e) => setInviteLink(e.target.value)}
+        />
+        <div className="modal-actions">
+          <button
+            className="primary"
+            data-testid="add-hub-from-link"
+            disabled={!inviteLink.trim()}
+            onClick={addFromLink}
+          >
+            Add hub from link
+          </button>
+        </div>
 
         <h3>Add a hub</h3>
         <label className="field-label" htmlFor="hub-name">Name</label>

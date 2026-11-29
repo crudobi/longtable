@@ -34,6 +34,7 @@ export function LocalApiSettingsModal({ onClose }: Props) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
+  const [copied, setCopied] = useState(false)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   useModalBehavior(dialogRef, onClose)
 
@@ -78,6 +79,16 @@ export function LocalApiSettingsModal({ onClose }: Props) {
       { ...settings, token: generateLocalApiToken() },
       'New token saved. Scripts using the old token stop working right away.',
     )
+  }
+
+  const copyToken = async () => {
+    try {
+      await navigator.clipboard.writeText(settings.token)
+    } catch {
+      /* clipboard unavailable — the token text is selectable below */
+    }
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
   }
 
   const applyPort = () => {
@@ -148,6 +159,9 @@ export function LocalApiSettingsModal({ onClose }: Props) {
                   new token — cuts off access right away.
                 </p>
                 <div className="modal-actions">
+                  <button data-testid="localapi-copy-token" onClick={() => void copyToken()}>
+                    {copied ? 'Copied!' : 'Copy token'}
+                  </button>
                   <button
                     data-testid="localapi-regenerate"
                     disabled={busy}

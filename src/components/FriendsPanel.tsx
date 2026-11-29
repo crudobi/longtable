@@ -311,6 +311,13 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           everything else in Longtable.
         </p>
 
+        {status && (
+          <p className="status" data-testid="friend-status">{status}</p>
+        )}
+        {error && (
+          <p className="status error" data-testid="friend-error">{error}</p>
+        )}
+
         <label className="field-label" htmlFor="friend-name">Your name (shown to friends)</label>
         <input
           id="friend-name"
@@ -354,7 +361,7 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           rows={3}
           value={joinCode}
           onChange={(e) => setJoinCode(e.target.value)}
-          placeholder='{"v":2,"kind":"friend",…}'
+          placeholder="Paste your friend's invite code here"
           data-testid="friend-join-code"
           aria-label="Friend invite code to join"
         />
@@ -397,78 +404,89 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           </p>
         ) : (
           <>
-            {manualMode !== 'answer' && (
+            {manualMode === 'idle' && (
               <>
-                <button
-                  data-testid="manual-offer-create"
-                  disabled={manualBusy || manualMode === 'offer'}
-                  onClick={() => void createManual()}
-                >
-                  {manualMode === 'offer' ? 'Offer created — send it to your friend' : 'Create a manual offer'}
-                </button>
-                {manualMode === 'offer' && (
-                  <>
-                    <label className="field-label" htmlFor="manual-offer-text">Your offer — send this to your friend</label>
-                    <textarea
-                      id="manual-offer-text"
-                      rows={3}
-                      readOnly
-                      value={manualOfferText}
-                      data-testid="manual-offer-text"
-                      aria-label="Manual offer"
-                      onFocus={(e) => e.target.select()}
-                    />
-                    <label className="field-label" htmlFor="manual-offer-link">…or as a link (the offer rides in the link, not on a server)</label>
-                    <textarea
-                      id="manual-offer-link"
-                      rows={3}
-                      readOnly
-                      value={manualOfferUrl}
-                      data-testid="manual-offer-link"
-                      aria-label="Manual offer link"
-                      onFocus={(e) => e.target.select()}
-                    />
-                    <label className="field-label" htmlFor="manual-answer-input">Paste their answer back here</label>
-                    <textarea
-                      id="manual-answer-input"
-                      rows={3}
-                      value={manualAnswerInput}
-                      onChange={(e) => setManualAnswerInput(e.target.value)}
-                      placeholder="Paste the answer blob"
-                      data-testid="manual-answer-input"
-                      aria-label="Manual answer to complete pairing"
-                    />
-                    <div className="modal-actions">
-                      <button
-                        className="primary"
-                        data-testid="manual-answer-complete"
-                        disabled={manualBusy || !manualAnswerInput.trim()}
-                        onClick={() => void completeManual()}
-                      >
-                        {manualBusy ? 'Pairing…' : 'Pair with this answer'}
-                      </button>
-                      <button
-                        className="ghost"
-                        data-testid="manual-offer-cancel"
-                        disabled={manualBusy}
-                        onClick={clearManual}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </>
-                )}
+                <p className="muted">Which side are you on?</p>
+                <div className="modal-actions">
+                  <button
+                    data-testid="manual-role-offer"
+                    disabled={manualBusy}
+                    onClick={() => void createManual()}
+                  >
+                    I start the pairing
+                  </button>
+                  <button
+                    data-testid="manual-role-answer"
+                    disabled={manualBusy}
+                    onClick={() => setManualMode('answer')}
+                  >
+                    I&rsquo;m answering a friend
+                  </button>
+                </div>
               </>
             )}
-            {manualMode !== 'offer' && (
+            {manualMode === 'offer' && (
               <>
-                <label className="field-label" htmlFor="manual-offer-input">…or paste a friend's manual offer (blob or link)</label>
+                <p className="muted">Offer created — send it to your friend:</p>
+                <label className="field-label" htmlFor="manual-offer-text">Your offer — send this to your friend</label>
+                <textarea
+                  id="manual-offer-text"
+                  rows={3}
+                  readOnly
+                  value={manualOfferText}
+                  data-testid="manual-offer-text"
+                  aria-label="Manual offer"
+                  onFocus={(e) => e.target.select()}
+                />
+                <label className="field-label" htmlFor="manual-offer-link">…or as a link (the offer rides in the link, not on a server)</label>
+                <textarea
+                  id="manual-offer-link"
+                  rows={3}
+                  readOnly
+                  value={manualOfferUrl}
+                  data-testid="manual-offer-link"
+                  aria-label="Manual offer link"
+                  onFocus={(e) => e.target.select()}
+                />
+                <label className="field-label" htmlFor="manual-answer-input">Paste their answer back here</label>
+                <textarea
+                  id="manual-answer-input"
+                  rows={3}
+                  value={manualAnswerInput}
+                  onChange={(e) => setManualAnswerInput(e.target.value)}
+                  placeholder="Paste their answer code"
+                  data-testid="manual-answer-input"
+                  aria-label="Manual answer to complete pairing"
+                />
+                <div className="modal-actions">
+                  <button
+                    className="primary"
+                    data-testid="manual-answer-complete"
+                    disabled={manualBusy || !manualAnswerInput.trim()}
+                    onClick={() => void completeManual()}
+                  >
+                    {manualBusy ? 'Pairing…' : 'Pair with this answer'}
+                  </button>
+                  <button
+                    className="ghost"
+                    data-testid="manual-offer-cancel"
+                    disabled={manualBusy}
+                    onClick={clearManual}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            )}
+            {manualMode === 'answer' && (
+              <>
+                <label className="field-label" htmlFor="manual-offer-input">Paste a friend&rsquo;s manual offer (code or link)</label>
                 <textarea
                   id="manual-offer-input"
                   rows={3}
                   value={manualOfferInput}
                   onChange={(e) => setManualOfferInput(e.target.value)}
-                  placeholder="Paste the offer blob or link"
+                  placeholder="Paste the offer code or link"
                   data-testid="manual-offer-input"
                   aria-label="Manual offer to answer"
                 />
@@ -481,18 +499,16 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
                   >
                     {manualBusy ? 'Pairing…' : 'Create answer'}
                   </button>
-                  {manualMode === 'answer' && (
-                    <button
-                      className="ghost"
-                      data-testid="manual-answer-cancel"
-                      disabled={manualBusy}
-                      onClick={clearManual}
-                    >
-                      Cancel
-                    </button>
-                  )}
+                  <button
+                    className="ghost"
+                    data-testid="manual-answer-cancel"
+                    disabled={manualBusy}
+                    onClick={clearManual}
+                  >
+                    Cancel
+                  </button>
                 </div>
-                {manualMode === 'answer' && manualAnswerText && (
+                {manualAnswerText && (
                   <>
                     <p className="muted">Waiting for the other device… send them your answer:</p>
                     <textarea
@@ -568,12 +584,6 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           </ul>
         )}
 
-        {status && (
-          <p className="status" data-testid="friend-status">{status}</p>
-        )}
-        {error && (
-          <p className="status error" data-testid="friend-error">{error}</p>
-        )}
         <div className="modal-actions">
           <button className="ghost" data-testid="close-friends" onClick={onClose}>
             Done

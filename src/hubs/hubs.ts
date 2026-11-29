@@ -345,6 +345,53 @@ export function addHub(
   return hub
 }
 
+/**
+ * Parse a hub invite link (Wave 7, U-M12): one link carrying all six
+ * hub fields, so adding a hub is a paste instead of six hand-typed
+ * fields:
+ *   longtable://hub?name=…&signaling=wss://…&turn=turn:…&turnUser=…&turnPass=…&appview=https://…&pds=https://…
+ * Only name/signaling/appview/pds are required (the same four the
+ * manual form requires); TURN fields are optional. Throws a plain
+ * Error when the text is not a hub invite link or a required field is
+ * missing. URL safety (no plaintext to a non-local host) is enforced
+ * later, by addHub — parsing alone never writes.
+ */
+export function parseHubInviteLink(text: string): Omit<HubConfig, 'id'> {
+  const trimmed = text.trim()
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    throw new Error('That is not a hub invite link — it should start with longtable://hub?')
+  }
+  if (url.protocol !== 'longtable:' || url.hostname !== 'hub') {
+    throw new Error('That is not a hub invite link — it should start with longtable://hub?')
+  }
+  const q = url.searchParams
+  const name = q.get('name')?.trim()
+  const signaling = q.get('signaling')?.trim()
+  const appview = q.get('appview')?.trim()
+  const pds = q.get('pds')?.trim()
+  if (!name) throw new Error('The invite link has no hub name.')
+  if (!signaling) throw new Error('The invite link has no signaling URL.')
+  if (!appview) throw new Error('The invite link has no discovery (AppView) URL.')
+  if (!pds) throw new Error('The invite link has no publishing (PDS) URL.')
+  const turn = q.get('turn')?.trim() || undefined
+  const turnUser = q.get('turnUser')?.trim() || undefined
+  const turnPass = q.get('turnPass') || undefined
+  return {
+    name,
+    signalingUrl: signaling,
+    ...(turn
+      ? { turnUrl: turn, stunUrl: turn.replace(/^turn:/, 'stun:') }
+      : {}),
+    ...(turnUser ? { turnUsername: turnUser } : {}),
+    ...(turnPass ? { turnCredential: turnPass } : {}),
+    appviewUrl: appview,
+    pdsUrl: pds,
+  }
+}
+
 /** Replace a hub's fields in place (id is immutable). */
 export function updateHub(
   id: string,

@@ -121,6 +121,12 @@ export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Pr
             </>
           )}
         </p>
+        <p className="muted">
+          Pubkey binding: the link between this device and your publishing
+          account — it proves a public recipe came from this device. It
+          is created automatically on first publish; you never need to
+          make it by hand.
+        </p>
 
         {!session && (
           <>
@@ -128,7 +134,7 @@ export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Pr
             <input
               id="pds-url"
               type="url"
-              placeholder="http://localhost:2583"
+              placeholder="https://your-pds.example"
               data-testid="field-pds-url"
               value={pdsUrl}
               onChange={(e) => setPdsUrl(e.target.value)}
