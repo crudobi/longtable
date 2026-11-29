@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { QR_SCAN_TIMEOUT_MS, startQrScan, type QrScanSession } from '../qrscan'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   /** Heading text, e.g. "Scan a share code". */
@@ -37,6 +38,8 @@ export function QrScannerModal({ title, onScanned, onClose }: Props) {
   // the timeout (opts.onTimeout) ends the session and reports it.
   const [elapsedSec, setElapsedSec] = useState(0)
   const [idleHint, setIdleHint] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   useEffect(() => {
     let session: QrScanSession | null = null
@@ -77,8 +80,8 @@ export function QrScannerModal({ title, onScanned, onClose }: Props) {
   }, [])
 
   return (
-    <div className="modal-backdrop" data-testid="qr-scanner">
-      <div className="modal" role="dialog" aria-label={title}>
+    <div className="modal-backdrop" data-testid="qr-scanner" {...backdropClickProps(onClose)}>
+      <div className="modal" role="dialog" aria-label={title} ref={dialogRef} tabIndex={-1}>
         <h2>{title}</h2>
         <video
           ref={videoRef}

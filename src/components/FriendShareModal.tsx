@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { Identity } from '../identity/identity'
 import { listFriends } from '../friends/friends'
 import { getRecipeKey } from '../friends/shelf'
 import { shareRecipeWithFriends } from '../friends/service'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   recipeId: string
@@ -24,6 +25,8 @@ export function FriendShareModal({ recipeId, recipeTitle, identity, onClose, onD
   )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   const toggle = (did: string) => {
     setChecked((prev) => {
@@ -48,8 +51,8 @@ export function FriendShareModal({ recipeId, recipeTitle, identity, onClose, onD
   }
 
   return (
-    <div className="modal-backdrop" data-testid="friend-share-modal">
-      <div className="modal" role="dialog" aria-label="Share with friends">
+    <div className="modal-backdrop" data-testid="friend-share-modal" {...backdropClickProps(onClose)}>
+      <div className="modal" role="dialog" aria-label="Share with friends" ref={dialogRef} tabIndex={-1}>
         <h2>Share “{recipeTitle}” with friends</h2>
         <p className="muted">
           The recipe is encrypted on this device; only the friends you pick

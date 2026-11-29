@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   addHub,
   getActiveHub,
@@ -8,6 +8,7 @@ import {
   type HubConfig,
 } from '../hubs/hubs'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   onClose: () => void
@@ -35,6 +36,8 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
   const [turnPass, setTurnPass] = useState('')
   const [appview, setAppview] = useState('')
   const [pds, setPds] = useState('')
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   const refresh = () => {
     setHubs(listHubs())
@@ -97,8 +100,8 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="hubs-modal">
-      <div className="modal modal-wide" role="dialog" aria-label="Hub settings">
+    <div className="modal-backdrop" data-testid="hubs-modal" {...backdropClickProps(onClose)}>
+      <div className="modal modal-wide" role="dialog" aria-label="Hub settings" ref={dialogRef} tabIndex={-1}>
         <h2>Hubs</h2>
         <p className="muted">
           A hub relays encrypted sync traffic, helps devices find each other,

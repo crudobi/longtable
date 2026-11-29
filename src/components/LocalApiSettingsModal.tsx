@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { friendlyError } from '../friendlyError'
 import { localApiAvailable } from '../localapi/plugin'
 import {
@@ -9,6 +9,7 @@ import {
   type LocalApiSettings,
 } from '../localapi/settings'
 import { localApiServerStatus, syncLocalApiServer } from '../localapi/server'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   onClose: () => void
@@ -33,6 +34,8 @@ export function LocalApiSettingsModal({ onClose }: Props) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   useEffect(() => {
     let live = true
@@ -92,8 +95,8 @@ export function LocalApiSettingsModal({ onClose }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="developer-modal">
-      <div className="modal modal-wide" role="dialog" aria-label="Developer settings">
+    <div className="modal-backdrop" data-testid="developer-modal" {...backdropClickProps(onClose)}>
+      <div className="modal modal-wide" role="dialog" aria-label="Developer settings" ref={dialogRef} tabIndex={-1}>
         <h2>Developer</h2>
         <h3>Localhost API</h3>
         {!available ? (

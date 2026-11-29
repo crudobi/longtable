@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { joinShare, parseSharePayload } from '../p2p/share'
 import { friendlyError } from '../friendlyError'
 import { currentScanCapability } from '../qrscan'
 import { QrScannerModal } from './QrScannerModal'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   onJoined: () => void
@@ -15,6 +16,8 @@ export function JoinModal({ onJoined, onClose }: Props) {
   const [busy, setBusy] = useState(false)
   const [scannerOpen, setScannerOpen] = useState(false)
   const scan = currentScanCapability()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   const join = async (text?: string) => {
     setError(null)
@@ -32,8 +35,8 @@ export function JoinModal({ onJoined, onClose }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="join-modal">
-      <div className="modal" role="dialog" aria-label="Join shared recipe">
+    <div className="modal-backdrop" data-testid="join-modal" {...backdropClickProps(onClose)}>
+      <div className="modal" role="dialog" aria-label="Join shared recipe" ref={dialogRef} tabIndex={-1}>
         <h2>Join a shared recipe</h2>
         <p className="muted">
           Paste the share code your friend sent you. The recipe will appear in

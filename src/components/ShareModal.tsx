@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
 import { peerCount } from '../p2p/share'
 import type { SharePayload } from '../p2p/share'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   payload: SharePayload
@@ -13,6 +14,8 @@ interface Props {
 export function ShareModal({ payload, onClose, onStopSharing }: Props) {
   const [peers, setPeers] = useState(0)
   const [copied, setCopied] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
   const code = JSON.stringify(payload)
 
   useEffect(() => {
@@ -33,8 +36,8 @@ export function ShareModal({ payload, onClose, onStopSharing }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="share-modal">
-      <div className="modal" role="dialog" aria-label="Share recipe">
+    <div className="modal-backdrop" data-testid="share-modal" {...backdropClickProps(onClose)}>
+      <div className="modal" role="dialog" aria-label="Share recipe" ref={dialogRef} tabIndex={-1}>
         <h2>Share “{payload.title}”</h2>
         <p className="muted">
           Your friend scans this code (or pastes the text below) in Longtable

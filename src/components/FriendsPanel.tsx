@@ -33,6 +33,7 @@ import {
 import { friendlyError } from '../friendlyError'
 import { currentScanCapability } from '../qrscan'
 import { QrScannerModal } from './QrScannerModal'
+import { backdropClickProps, ConfirmDialog, useModalBehavior } from './modalShell'
 
 interface Props {
   identity: Identity
@@ -57,6 +58,10 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   const [scannerOpen, setScannerOpen] = useState(false)
   const scan = currentScanCapability()
   const pairingRef = useRef(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
+  // U-L4: unfriend confirms through the app dialog, not window.confirm.
+  const [unfriendTarget, setUnfriendTarget] = useState<FriendRecord | null>(null)
 
   // Manual-SDP fallback (E3): pair with no hub in the path. The offer
   // and answer are copy/paste blobs (or a link carrying the offer in
@@ -275,7 +280,13 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   }
 
   const unfriend = async (friend: FriendRecord) => {
-    if (!window.confirm(`Remove ${friend.name || shortDid(friend.did)} as a friend? They will stop receiving updates to recipes you shared — those recipes get re-keyed. But recipes they have already received stay readable on their device: unfriending can't take back a copy that's already been delivered.`)) return
+    setUnfriendTarget(friend)
+  }
+
+  const confirmUnfriend = async () => {
+    const friend = unfriendTarget
+    if (!friend) return
+    setUnfriendTarget(null)
     setBusy(true)
     setError(null)
     try {
@@ -291,8 +302,8 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   }
 
   return (
-    <div className="modal-backdrop" data-testid="friends-panel">
-      <div className="modal modal-wide" role="dialog" aria-label="Friends">
+    <div className="modal-backdrop" data-testid="friends-panel" {...backdropClickProps(onClose)}>
+      <div className="modal modal-wide" role="dialog" aria-label="Friends" ref={dialogRef} tabIndex={-1}>
         <h2>Friends</h2>
         <p className="muted">
           Friends exchange recipes directly, encrypted so only the friends
@@ -569,6 +580,16 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
           </button>
         </div>
       </div>
+      {unfriendTarget && (
+        <ConfirmDialog
+          title={`Remove ${unfriendTarget.name || shortDid(unfriendTarget.did)} as a friend?`}
+          message="They will stop receiving updates to recipes you shared — those recipes get re-keyed. But recipes they have already received stay readable on their device: unfriending can't take back a copy that's already been delivered."
+          confirmLabel="Remove friend"
+          danger
+          onConfirm={() => void confirmUnfriend()}
+          onCancel={() => setUnfriendTarget(null)}
+        />
+      )}
       {scannerOpen && (
         <QrScannerModal
           title="Scan a friend's invite code"

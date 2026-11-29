@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RecipeInput, SourceTimestamps } from '../types'
 import { MAX_IMPORT_FILE_BYTES, type ImportProvenance } from '../importers/contract'
 import type { ImporterInput, RecipeImporter } from '../importers/contract'
@@ -9,6 +9,7 @@ import {
   runImporter,
 } from '../importers/registry'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   onClose: () => void
@@ -51,6 +52,8 @@ export function ImportPanel({ onClose, onImported }: Props) {
   const [result, setResult] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   // Drop-in plugins load lazily; refresh the list when they land.
   useEffect(() => {
@@ -162,8 +165,8 @@ export function ImportPanel({ onClose, onImported }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="import-panel">
-      <div className="modal modal-wide" role="dialog" aria-label="Import recipes">
+    <div className="modal-backdrop" data-testid="import-panel" {...backdropClickProps(onClose)}>
+      <div className="modal modal-wide" role="dialog" aria-label="Import recipes" ref={dialogRef} tabIndex={-1}>
         <h2>Import recipes</h2>
         <p className="muted">
           Bring recipes in from another app or a file. Pick where they're

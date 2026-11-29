@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { UrlImportError, importRecipeFromUrl, type UrlImportResult } from '../importers/urlImport'
+import { useModalBehavior } from './modalShell'
 
 interface Props {
   onImport: (result: UrlImportResult) => void
@@ -15,6 +16,8 @@ export function UrlImportDialog({ onImport, onClose }: Props) {
   const [url, setUrl] = useState('')
   const [status, setStatus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   const run = async () => {
     setBusy(true)
@@ -42,6 +45,8 @@ export function UrlImportDialog({ onImport, onClose }: Props) {
         className="dialog"
         role="dialog"
         aria-label="Import recipe from URL"
+        ref={dialogRef}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         <h2>Import from URL</h2>

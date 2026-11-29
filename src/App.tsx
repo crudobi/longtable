@@ -83,6 +83,7 @@ import {
 } from './secrets/secretStore'
 import { HubSettingsModal } from './components/HubSettingsModal'
 import { LocalApiSettingsModal } from './components/LocalApiSettingsModal'
+import { ConfirmDialog, LiveRegion } from './components/modalShell'
 import { createLocalApiHost, LocalApiError } from './localapi/host'
 import { setLocalApiHost, syncLocalApiServer } from './localapi/server'
 import {
@@ -184,6 +185,19 @@ export default function App() {
   const [backupOpen, setBackupOpen] = useState(false)
   const [hubsOpen, setHubsOpen] = useState(false)
   const [developerOpen, setDeveloperOpen] = useState(false)
+  /**
+   * Wave 7 (U-L4): the pending destructive confirm, rendered as the
+   * app's own ConfirmDialog instead of window.confirm. `run` holds the
+   * post-confirm half of the flow (delete / going-public / discard);
+   * nothing runs until the user taps the confirm button.
+   */
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string
+    message: string
+    confirmLabel: string
+    danger: boolean
+    run: () => void | Promise<void>
+  } | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const detailIdRef = useRef<string | null>(null)
 
@@ -537,27 +551,29 @@ export default function App() {
     async (id: string) => {
       const summary = summaries.find((s) => s.id === id)
       const name = summary?.title || 'this recipe'
-      if (
-        !window.confirm(
-          `Delete "${name}"? This cannot be undone. ${TOMBSTONE_NOTICE}`,
-        )
-      )
-        return
-      try {
-        await performDelete(id)
-      } catch (e) {
-        if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
-          // H5: the delete was refused before anything changed — the
-          // public copy is still listed. Say so and stay on the
-          // recipe; do not navigate away as if it were deleted.
-          // M-NEW-5: the wrong-account refusal says so the same way.
-          setError(e.message)
-          return
-        }
-        throw e
-      }
-      await refresh()
-      setView({ name: 'list' })
+      setPendingConfirm({
+        title: `Delete "${name}"?`,
+        message: `This cannot be undone. ${TOMBSTONE_NOTICE}`,
+        confirmLabel: 'Delete',
+        danger: true,
+        run: async () => {
+          try {
+            await performDelete(id)
+          } catch (e) {
+            if (e instanceof PublicCopyLiveError || e instanceof WrongAccountError) {
+              // H5: the delete was refused before anything changed — the
+              // public copy is still listed. Say so and stay on the
+              // recipe; do not navigate away as if it were deleted.
+              // M-NEW-5: the wrong-account refusal says so the same way.
+              setError(e.message)
+              return
+            }
+            throw e
+          }
+          await refresh()
+          setView({ name: 'list' })
+        },
+      })
     },
     [summaries, performDelete, refresh],
   )
@@ -586,28 +602,13 @@ export default function App() {
     [],
   )
 
-  const handleSetVisibility = useCallback(
+  /**
+   * The visibility switch itself, after any confirm: the try/catch body
+   * of the old handleSetVisibility, split out so the going-public
+   * confirm (U-L4) can park the flow in pendingConfirm and resume it.
+   */
+  const doSetVisibility = useCallback(
     async (id: string, recipe: Recipe, tier: VisibilityTier) => {
-      // Going public is the one wide-exposure move in the app, so — like
-      // delete and unfriend — it confirms first, with the consequence in
-      // plain words. Private and friends-only stay one tap, and leaving
-      // public (which only removes exposure) stays one tap too.
-      if (tier === 'public' && recipe.visibility !== 'public') {
-        const name = recipe.title || 'this recipe'
-        // L-NEW-10: the going-public confirm says so BEFORE the flip
-        // when friends shares are live — the old flow only told the
-        // user afterwards, in a banner that clears on the next action.
-        const friendsLive = (getRecipeKey(id)?.friends ?? []).length > 0
-        if (
-          !window.confirm(
-            `Make "${name}" public? Anyone with Longtable can find and read it, and it will be listed under your publishing account. You can make it private again later — but copies other people have saved stay theirs.${
-              friendsLive ? ` ${FRIENDS_SHARES_LIVE_NOTICE}` : ''
-            }`,
-          )
-        ) {
-          return
-        }
-      }
       try {
         setError(null)
         const warnings = await applyVisibility(id, recipe, tier)
@@ -639,6 +640,34 @@ export default function App() {
       }
     },
     [applyVisibility, refresh, openDetail],
+  )
+
+  const handleSetVisibility = useCallback(
+    async (id: string, recipe: Recipe, tier: VisibilityTier) => {
+      // Going public is the one wide-exposure move in the app, so — like
+      // delete and unfriend — it confirms first, with the consequence in
+      // plain words. Private and friends-only stay one tap, and leaving
+      // public (which only removes exposure) stays one tap too.
+      if (tier === 'public' && recipe.visibility !== 'public') {
+        const name = recipe.title || 'this recipe'
+        // L-NEW-10: the going-public confirm says so BEFORE the flip
+        // when friends shares are live — the old flow only told the
+        // user afterwards, in a banner that clears on the next action.
+        const friendsLive = (getRecipeKey(id)?.friends ?? []).length > 0
+        setPendingConfirm({
+          title: `Make "${name}" public?`,
+          message:
+            `Anyone with Longtable can find and read it, and it will be listed under your publishing account. You can make it private again later — but copies other people have saved stay theirs.` +
+            (friendsLive ? ` ${FRIENDS_SHARES_LIVE_NOTICE}` : ''),
+          confirmLabel: 'Make public',
+          danger: false,
+          run: () => void doSetVisibility(id, recipe, tier),
+        })
+        return
+      }
+      await doSetVisibility(id, recipe, tier)
+    },
+    [doSetVisibility],
   )
 
   const handleSetVisibilityRef = useRef(handleSetVisibility)
@@ -923,17 +952,19 @@ export default function App() {
     (entry: CorruptStoreEntry) => {
       if (entry.key === IDENTITY_SECRET_KEY) return
       const label = corruptStoreLabel(entry.key)
-      if (
-        !window.confirm(
-          `Discard the damaged ${label}? The damaged copy is preserved under ${entry.quarantineKey}, ` +
-            `but this device will forget the ${label} as it was — you will need to re-enter it, or restore it from a backup.`,
-        )
-      ) {
-        return
-      }
-      discardCorruptStore(secretKv, entry.key)
-      setCorruptStores(listCorruptStores())
-      void refresh()
+      setPendingConfirm({
+        title: `Discard the damaged ${label}?`,
+        message:
+          `The damaged copy is preserved under ${entry.quarantineKey}, ` +
+          `but this device will forget the ${label} as it was — you will need to re-enter it, or restore it from a backup.`,
+        confirmLabel: 'Discard',
+        danger: true,
+        run: () => {
+          discardCorruptStore(secretKv, entry.key)
+          setCorruptStores(listCorruptStores())
+          void refresh()
+        },
+      })
     },
     [refresh],
   )
@@ -1016,6 +1047,9 @@ export default function App() {
 
   return (
     <div className="app">
+      <LiveRegion
+        message={[error, ...startupNotices].filter(Boolean).join(' ')}
+      />
       {error && <p className="status error">{error}</p>}
       {startupNotices.length > 0 && (
         <div className="status" data-testid="startup-notices">
@@ -1224,6 +1258,20 @@ export default function App() {
             setFriendShareId(null)
             void refresh()
           }}
+        />
+      )}
+      {pendingConfirm && (
+        <ConfirmDialog
+          title={pendingConfirm.title}
+          message={pendingConfirm.message}
+          confirmLabel={pendingConfirm.confirmLabel}
+          danger={pendingConfirm.danger}
+          onConfirm={() => {
+            const c = pendingConfirm
+            setPendingConfirm(null)
+            void c.run()
+          }}
+          onCancel={() => setPendingConfirm(null)}
         />
       )}
     </div>

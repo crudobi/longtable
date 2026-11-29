@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Identity } from '../identity/identity'
 import {
   AtprotoClient,
@@ -9,6 +9,7 @@ import {
   type AtprotoSession,
 } from '../public/atproto'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   identity: Identity | null
@@ -33,6 +34,8 @@ export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Pr
   const [binding, setBinding] = useState<string>('unknown')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
 
   const checkBinding = useCallback(
     async (sess: AtprotoSession | null) => {
@@ -87,8 +90,8 @@ export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Pr
   }
 
   return (
-    <div className="modal-backdrop" data-testid="publish-settings-modal">
-      <div className="modal" role="dialog" aria-label="Publishing settings">
+    <div className="modal-backdrop" data-testid="publish-settings-modal" {...backdropClickProps(onClose)}>
+      <div className="modal" role="dialog" aria-label="Publishing settings" ref={dialogRef} tabIndex={-1}>
         <h2>Publishing account</h2>
         <p className="muted">
           Publishing is optional, and only for recipes you mark public: it

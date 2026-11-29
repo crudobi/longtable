@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { RecipeInput } from '../types'
 import {
   loadAppViewUrl,
@@ -17,6 +17,7 @@ import {
 } from '../public/discover'
 import { getActiveHub } from '../hubs/hubs'
 import { friendlyError } from '../friendlyError'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface DiscoverProps {
   onClose: () => void
@@ -163,6 +164,8 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
   const [searched, setSearched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  useModalBehavior(dialogRef, onClose)
   const [saveError, setSaveError] = useState<string | null>(null)
 
   const search = async () => {
@@ -260,8 +263,8 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="discover-panel">
-      <div className="modal modal-wide" role="dialog" aria-label="Discover public recipes">
+    <div className="modal-backdrop" data-testid="discover-panel" {...backdropClickProps(onClose)}>
+      <div className="modal modal-wide" role="dialog" aria-label="Discover public recipes" ref={dialogRef} tabIndex={-1}>
         {selected ? (
           <PublicRecipeView
             record={selected}

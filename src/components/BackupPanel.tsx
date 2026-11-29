@@ -13,6 +13,7 @@ import { collectExport, exportFileName, serializeExport } from '../backup/export
 import { shareOrDownloadFile } from '../backup/fileShare'
 import { friendlyError } from '../friendlyError'
 import { flushSecrets, secretKv } from '../secrets/secretStore'
+import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
   /**
@@ -63,6 +64,12 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
   const [result, setResult] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  // After a successful restore the app is about to reload; Escape or a
+  // backdrop click must not close the panel out from under the reload.
+  useModalBehavior(dialogRef, () => {
+    if (!mustReload) onClose()
+  })
 
   const clearSecrets = () => {
     setCreatePass('')
@@ -232,8 +239,14 @@ export function BackupPanel({ identity, onClose, onRestored }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" data-testid="backup-panel">
-      <div className="modal modal-wide" role="dialog" aria-label="Backup and restore">
+    <div
+      className="modal-backdrop"
+      data-testid="backup-panel"
+      {...backdropClickProps(() => {
+        if (!mustReload) onClose()
+      })}
+    >
+      <div className="modal modal-wide" role="dialog" aria-label="Backup and restore" ref={dialogRef} tabIndex={-1}>
         <h2>Backup &amp; restore</h2>
         <p className="muted">
           Your recipes, friends, and identity live only on this device —
