@@ -420,18 +420,25 @@ describe('onShareUpdate origin (NEW-M7 merge notice)', () => {
       })
       expect(seen).toEqual([false])
       // A sync update applied with an origin (what y-webrtc does for
-      // remote peers) carries it through.
+      // remote peers) carries it through. The remote edit targets a
+      // different key than the local edit: a same-key concurrent edit
+      // is a Yjs LWW tiebreak on (clock, clientID), and both structs
+      // land on clock 0 with random clientIDs, so asserting the remote
+      // value wins is a coin flip (this test failed 3 of 5 runs in CI).
+      // A different key still proves the update applied with
+      // remote=true, and the local value is preserved.
       const other = new Y.Doc({ guid: id })
       try {
         other.transact(() => {
-          other.getMap(RECIPE_MAP).set('title', 'Remote Edit')
+          other.getMap(RECIPE_MAP).set('description', 'Remote Edit')
         })
         Y.applyUpdate(doc, Y.encodeStateAsUpdate(other), { room: roomForRecipe(id) })
       } finally {
         other.destroy()
       }
       expect(seen).toEqual([false, true])
-      expect(doc.getMap(RECIPE_MAP).get('title')).toBe('Remote Edit')
+      expect(doc.getMap(RECIPE_MAP).get('title')).toBe('Local Edit')
+      expect(doc.getMap(RECIPE_MAP).get('description')).toBe('Remote Edit')
     } finally {
       unsub()
     }
