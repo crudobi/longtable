@@ -1002,6 +1002,40 @@ export async function reconcileIndexOrphans(
             }
           })
         }
+        // NEW-M2: backfill the index title + updatedAt from the doc
+        // too. A P2P guest's index title is set once at join
+        // (registerSharedRecipe); when the host renames or edits, the
+        // doc moves but the index entry does not — the list shows the
+        // old title and sort order while the detail view shows the
+        // new one. The doc is the truth for both fields, so a
+        // disagreement is stale, not a conflict; write the live entry
+        // (never a rebuilt snapshot) and only when it disagrees.
+        // (Within one session a rename still shows stale in the list
+        // until the next launch — the live refresh reads the index
+        // only. The startup pass is the heal; see docs/merge-
+        // semantics.md.)
+        if (
+          entry.title !== recipe.title ||
+          (recipe.updatedAt !== '' && entry.updatedAt !== recipe.updatedAt)
+        ) {
+          touched = true
+          indexDoc.transact(() => {
+            const live = map.get(id)
+            if (live instanceof Y.Map) {
+              if (live.get('title') !== recipe.title) {
+                live.set('title', recipe.title)
+              }
+              // A doc with no updatedAt at all (pre-versioning) leaves
+              // the index stamp alone — '' is not a time.
+              if (
+                recipe.updatedAt !== '' &&
+                live.get('updatedAt') !== recipe.updatedAt
+              ) {
+                live.set('updatedAt', recipe.updatedAt)
+              }
+            }
+          })
+        }
       } catch (e) {
         // Read failure, not an empty document — leave the entry alone.
         console.warn(

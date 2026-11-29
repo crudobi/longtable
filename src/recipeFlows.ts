@@ -125,7 +125,8 @@ export interface FlowContext {
 export const TOMBSTONE_NOTICE =
   'Friends who already received this recipe will have their copies ' +
   'removed when their device next syncs; a copy on a device that never ' +
-  'syncs again stays.'
+  'syncs again stays. Guests who joined by QR code keep their copies — ' +
+  'there is no way to recall those.'
 
 // H5 (Wave 6B): the signed-out case no longer warns-and-proceeds —
 // see PublicCopyLiveError above; there is no notice constant anymore.

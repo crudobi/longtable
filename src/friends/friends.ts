@@ -393,6 +393,13 @@ export interface Hello {
    * Advisory only — NOT covered by the hello signature, so a pairing-room
    * MITM could force a downgrade to the legacy derivation (exactly the
    * pre-fix behavior, no worse); it cannot forge a pairing.
+   *
+   * sec N-L8 (accepted residual — see docs/accepted-risks.md): the
+   * S8 backstop is opt-in by the peer, not enforced by the inviter —
+   * a peer holding the pairSecret can strip this field and land in
+   * the legacy shared room, defeating the DID-bound isolation for
+   * their own pairing. The parked follow-up is to require v2 for new
+   * pairings after a legacy sunset (a behavior change, not built).
    */
   channelVersion?: number
 }

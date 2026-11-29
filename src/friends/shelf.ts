@@ -743,7 +743,20 @@ export async function publishShare(
   }
 }
 
-/** Remove a recipe's payload/envelope/manifest refs from a shelf doc. */
+/** Remove a recipe's payload/envelope/manifest refs from a shelf doc.
+ *
+ * rel NEW-L21 (accepted Yjs residual — see docs/accepted-risks.md):
+ * deleting the entries does NOT erase the bytes from the doc's Yjs
+ * update log, so a peer holding pre-delete shelf state can still
+ * extract the (encrypted) payload — and the old recipe key in their
+ * envelope still decrypts it. Rotating the key here would change
+ * nothing for that peer: they already hold the old key, and there is
+ * nobody left to republish a new key to (unshare is exactly "nobody
+ * gets this recipe anymore"; the key record is dropped by the caller).
+ * The protection that DOES apply is the tombstone below (friends'
+ * copies are recalled on next sync) plus the re-key on unfriend /
+ * de-authorize for the paths that keep other recipients.
+ */
 export async function unpublishShare(
   doc: Y.Doc,
   identity: Identity,

@@ -16,6 +16,13 @@ interface Props {
   onSetVisibility?: (recipe: Recipe, tier: VisibilityTier) => void
   /** Open the ATProto publishing settings (also used when going public signed-out). */
   onOpenPublishSettings?: () => void
+  /**
+   * How many friends hold a live encrypted copy of this recipe
+   * (L-NEW-10): the vault's authorized-friend set for it. When
+   * non-zero the detail view says so persistently — the tier badge
+   * alone never showed that the friends channel is still open.
+   */
+  friendsShareCount?: number
 }
 
 function formatMinutes(min?: number): string {
@@ -31,6 +38,7 @@ export function RecipeDetail({
   onBack,
   onSetVisibility,
   onOpenPublishSettings,
+  friendsShareCount = 0,
 }: Props) {
   const tier: VisibilityTier = recipe.visibility ?? 'private'
   return (
@@ -67,6 +75,15 @@ export function RecipeDetail({
       {recipe.visibility === 'public' && (
         <p className="badge" data-testid="visibility-badge">
           Public — published for anyone to find
+        </p>
+      )}
+
+      {friendsShareCount > 0 && (
+        <p className="muted" data-testid="friends-shares-live">
+          Also shared with {friendsShareCount}{' '}
+          {friendsShareCount === 1 ? 'friend' : 'friends'} — they keep
+          receiving encrypted updates. Stop sharing it with a friend to
+          end that copy.
         </p>
       )}
 

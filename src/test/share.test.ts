@@ -28,13 +28,16 @@ import {
   destroyAllShareProviders,
   getShare,
   joinShare,
+  onShareUpdate,
   parseSharePayload,
   roomForRecipe,
   shareRecipe,
   type SharePayload,
 } from '../p2p/share'
 import { getOrCreateDoc, getRepo } from '../store/repo'
-import { RECIPE_MAP } from '../store/recipes'
+import { RECIPE_MAP, memoryStore } from '../store/recipes'
+import { getRecipeProvenance } from '../friends/provenance'
+import { applyVisibilityFlow } from '../recipeFlows'
 
 function mkLocalStorage(): Storage {
   const m = new Map<string, string>()
@@ -291,6 +294,147 @@ describe('parseSharePayload validation', () => {
       }),
     )
     expect(parsed.recipeId).toBe(id)
+  })
+})
+
+describe('H5 P2P provenance (v2 payload + join records it)', () => {
+  it('shareRecipe mints v2 with the owner DID when given, v1 without it', async () => {
+    const kv = memoryStore()
+    const id = freshId()
+    await seedDoc(id, 'Owned')
+    const v2 = await shareRecipe(id, 'Owned', 'wss://test:4444', kv, 'did:plc:owner123')
+    expect(v2.v).toBe(2)
+    expect(v2.ownerDid).toBe('did:plc:owner123')
+    expect(parseSharePayload(JSON.stringify(v2)).ownerDid).toBe('did:plc:owner123')
+
+    const id2 = freshId()
+    await seedDoc(id2, 'No Owner')
+    const v1 = await shareRecipe(id2, 'No Owner', 'wss://test:4444', kv)
+    expect(v1.v).toBe(1)
+    expect(v1.ownerDid).toBeUndefined()
+  })
+
+  it('parseSharePayload rejects v2 without an owner DID and v1 carrying one', async () => {
+    const id = freshId()
+    const snapshot = await snapshotOf(id, 'V2')
+    const base = {
+      room: roomForRecipe(id),
+      signaling: 'wss://test:4444',
+      recipeId: id,
+      title: 'V2',
+      snapshot,
+    }
+    expect(() =>
+      parseSharePayload(JSON.stringify({ ...base, v: 2 })),
+    ).toThrow(/not a valid Longtable share invitation/)
+    expect(() =>
+      parseSharePayload(JSON.stringify({ ...base, v: 1, ownerDid: 'did:plc:owner123' })),
+    ).toThrow(/not a valid Longtable share invitation/)
+    const parsed = parseSharePayload(
+      JSON.stringify({ ...base, v: 2, ownerDid: 'did:plc:owner123' }),
+    )
+    expect(parsed.v).toBe(2)
+    expect(parsed.ownerDid).toBe('did:plc:owner123')
+  })
+
+  it('joining a v2 copy records provenance; the copy refuses publish and QR-share', async () => {
+    const kv = memoryStore()
+    const id = freshId()
+    const snapshot = await snapshotOf(id, 'Host Recipe')
+    const payload: SharePayload = {
+      v: 2,
+      room: roomForRecipe(id),
+      signaling: 'wss://test:4444',
+      recipeId: id,
+      title: 'Host Recipe',
+      snapshot,
+      ownerDid: 'did:plc:hostowner',
+    }
+    await joinShare(payload, { kv })
+    const prov = getRecipeProvenance(id, kv)
+    expect(prov?.ownerDid).toBe('did:plc:hostowner')
+    expect(prov?.recipeId).toBe(id)
+
+    // QR-share onward refuses at the H4 gate.
+    await expect(
+      shareRecipe(id, 'Host Recipe', 'wss://test:4444', kv),
+    ).rejects.toThrow(/not yours to publish or share/)
+    // Going public refuses at the flow gate (before any session step).
+    await expect(
+      applyVisibilityFlow(
+        id,
+        {
+          title: 'Host Recipe',
+          ingredients: [],
+          steps: [],
+          photos: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        'public',
+        { identity: null, kv },
+      ),
+    ).rejects.toThrow(/not yours to publish or share/)
+  })
+
+  it('joining a v1 copy records no provenance — it stays ungated until re-shared', async () => {
+    const kv = memoryStore()
+    const id = freshId()
+    const snapshot = await snapshotOf(id, 'Old Share')
+    const payload: SharePayload = {
+      v: 1,
+      room: roomForRecipe(id),
+      signaling: 'wss://test:4444',
+      recipeId: id,
+      title: 'Old Share',
+      snapshot,
+    }
+    await joinShare(payload, { kv })
+    expect(getRecipeProvenance(id, kv)).toBeNull()
+    // …and re-joining the same recipe from a v2 payload heals it.
+    await joinShare({ ...payload, v: 2, ownerDid: 'did:plc:hostowner' }, { kv })
+    expect(getRecipeProvenance(id, kv)?.ownerDid).toBe('did:plc:hostowner')
+  })
+})
+
+describe('onShareUpdate origin (NEW-M7 merge notice)', () => {
+  it('reports local edits as non-remote and applied sync updates as remote', async () => {
+    const id = freshId()
+    const snapshot = await snapshotOf(id, 'Origin')
+    const payload: SharePayload = {
+      v: 1,
+      room: roomForRecipe(id),
+      signaling: 'wss://test:4444',
+      recipeId: id,
+      title: 'Origin',
+      snapshot,
+    }
+    await joinShare(payload)
+    const doc = await getOrCreateDoc(getRepo(), id)
+    const seen: boolean[] = []
+    const unsub = onShareUpdate((remote) => seen.push(remote))
+    try {
+      // A local transact (what updateRecipe does) carries a null origin.
+      doc.transact(() => {
+        doc.getMap(RECIPE_MAP).set('title', 'Local Edit')
+      })
+      expect(seen).toEqual([false])
+      // A sync update applied with an origin (what y-webrtc does for
+      // remote peers) carries it through.
+      const other = new Y.Doc({ guid: id })
+      try {
+        other.transact(() => {
+          other.getMap(RECIPE_MAP).set('title', 'Remote Edit')
+        })
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(other), { room: roomForRecipe(id) })
+      } finally {
+        other.destroy()
+      }
+      expect(seen).toEqual([false, true])
+      expect(doc.getMap(RECIPE_MAP).get('title')).toBe('Remote Edit')
+    } finally {
+      unsub()
+    }
   })
 })
 

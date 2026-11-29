@@ -34,6 +34,13 @@
  * A share ends only through leaveShare(), which destroys the provider and
  * deletes the record — deleting the recipe or narrowing its visibility
  * without leaving would resurrect the room on the next launch.
+ *
+ * Provenance (H5): a v2 share payload names the recipe's owner DID
+ * (SharePayload.ownerDid). joinShare records it as received
+ * provenance, so the H4 gate refuses to publish or QR-share the
+ * guest's copy onward — a guest can never re-publish the host's
+ * recipe as their own. v1 payloads (no owner) stay ungated until
+ * re-shared; see src/friends/provenance.ts.
  */
 import * as Y from 'yjs'
 import { getOrCreateDoc, getRepo, dropDoc } from '../store/repo'
@@ -50,6 +57,7 @@ import {
 import {
   getRecipeProvenance,
   receivedRecipeRefusal,
+  recordReceivedProvenance,
 } from '../friends/provenance'
 
 // y-webrtc is lazy-loaded on first joinRoom: it pulls in WebRTC shims that we
@@ -87,7 +95,16 @@ function base64ToU8(b64: string): Uint8Array {
 }
 
 export interface SharePayload {
-  v: 1
+  /**
+   * Payload version. 1 = the original shape (no owner); 2 = carries
+   * `ownerDid` (H5), so a guest can record provenance and the H4 gate
+   * refuses re-publish / re-share of the host's recipe. v1 payloads
+   * are still accepted (fallback) but stay ungated until re-shared —
+   * see docs/architecture.md (p2p) and src/friends/provenance.ts.
+   * A v1 payload carrying `ownerDid` is rejected: no build mints
+   * that shape, so it is forged or corrupted.
+   */
+  v: 1 | 2
   /** y-webrtc room both devices join */
   room: string
   /** signaling server URL both devices use */
@@ -98,6 +115,15 @@ export interface SharePayload {
   title: string
   /** base64-encoded Yjs state update (snapshot) for instant initial sync */
   snapshot: string
+  /**
+   * DID of the recipe's owner (v2 only). The guest records it as
+   * provenance (recordReceivedProvenance in joinShare), so the H4
+   * gate at every wide-exposure exit refuses to publish or QR-share
+   * the copy onward. Absent on v1 payloads minted before this field
+   * existed — those copies stay ungated until the host re-shares
+   * (minting a v2 payload) and the guest re-joins.
+   */
+  ownerDid?: string
   /**
    * Base64 32-byte room secret, used as the y-webrtc password. Absent in
    * payloads minted by builds before room authentication existed.
@@ -128,8 +154,15 @@ function newShareSecret(): string {
 
 const providers = new Map<string, WebrtcProviderType>()
 
-/** Callbacks fired when any shared doc updates (local or remote edit). */
-const updateListeners = new Set<() => void>()
+/**
+ * Callbacks fired when any shared doc updates (local or remote edit).
+ * The argument says whether the update arrived over the wire: y-webrtc
+ * applies remote sync with a non-null transaction origin (the room),
+ * while local transacts and IndexedDB loads carry a null origin
+ * (NEW-M7 merge notice — the app only warns about REMOTE changes
+ * landing under an open detail view, never about the user's own save).
+ */
+const updateListeners = new Set<(remote: boolean) => void>()
 
 /**
  * Subscribe to shared-doc updates. The app uses this to refresh the list and
@@ -140,17 +173,28 @@ const updateListeners = new Set<() => void>()
  * Used to verify CRDT merge when y-webrtc transport is unavailable
  * (e.g. emulator NAT). Not for production use.
  */
-export function onShareUpdate(cb: () => void): () => void {
+export function onShareUpdate(cb: (remote: boolean) => void): () => void {
   updateListeners.add(cb)
   return () => {
     updateListeners.delete(cb)
   }
 }
 
-function notifyUpdate(): void {
+/**
+ * The doc 'update' listener attached in joinRoom (named so leaveShare
+ * can detach exactly this function). The origin is the Yjs transaction
+ * origin: non-null only for updates applied from a peer over y-webrtc
+ * (see the updateListeners comment above).
+ */
+function handleDocUpdate(_update: Uint8Array, origin: unknown): void {
+  notifyUpdate(origin)
+}
+
+function notifyUpdate(origin?: unknown): void {
+  const remote = origin !== null && origin !== undefined
   for (const cb of updateListeners) {
     try {
-      cb()
+      cb(remote)
     } catch (e) {
       console.warn('share update listener failed', e)
     }
@@ -377,7 +421,7 @@ async function joinRoom(
       },
     })
     providers.set(room, p)
-    doc.on('update', notifyUpdate)
+    doc.on('update', handleDocUpdate)
   }
   return p
 }
@@ -432,7 +476,7 @@ export function leaveShare(recipeId: string): void {
   const cached = getRepo().docs.get(recipeId)
   if (cached) {
     try {
-      cached.doc.off('update', notifyUpdate)
+      cached.doc.off('update', handleDocUpdate)
     } catch {
       /* ignore */
     }
@@ -452,6 +496,15 @@ export async function shareRecipe(
   title: string,
   signaling: string = getActiveHub().signalingUrl,
   kv: KeyValueStore = secretKv,
+  /**
+   * The owner's DID (H5). When given, the payload is v2 and carries
+   * it, so guests record provenance and cannot re-publish or re-share
+   * the recipe as their own. When omitted the payload is v1 (the
+   * pre-fix shape) and guests stay ungated — the App always passes
+   * its identity DID; only programmatic callers without an identity
+   * mint v1.
+   */
+  ownerDid?: string,
 ): Promise<SharePayload> {
   const provenance = getRecipeProvenance(recipeId, kv)
   if (provenance) throw new Error(receivedRecipeRefusal(provenance))
@@ -473,6 +526,22 @@ export async function shareRecipe(
   // Embed a snapshot so the guest gets content instantly, even if y-webrtc
   // hasn't synced yet. y-webrtc handles live updates after the join.
   const snapshot = u8ToBase64(Y.encodeStateAsUpdate(doc))
+  // H5: a v2 payload names the owner, so the guest can record
+  // provenance. A caller without an identity mints v1 — same bytes
+  // as before, ungated until re-shared.
+  if (ownerDid !== undefined) {
+    return {
+      v: 2 as const,
+      room,
+      signaling,
+      recipeId,
+      title,
+      snapshot,
+      secret,
+      ownerDid,
+      ...(upgradedFromLegacy ? { upgradedFromLegacy: true as const } : {}),
+    }
+  }
   return {
     v: 1 as const,
     room,
@@ -516,7 +585,15 @@ async function waitForContent(doc: Y.Doc, timeoutMs: number): Promise<void> {
 
 export async function joinShare(
   payload: SharePayload,
-  opts: { contentTimeoutMs?: number } = {},
+  opts: {
+    contentTimeoutMs?: number
+    /**
+     * Store the provenance record reads/writes (H5). Defaults to the
+     * app's secret store — the same store the H4 gates read. Tests
+     * pass their injected store here.
+     */
+    kv?: KeyValueStore
+  } = {},
 ): Promise<void> {
   const repo = getRepo()
   const doc = await getOrCreateDoc(repo, payload.recipeId)
@@ -581,6 +658,24 @@ export async function joinShare(
       role: 'guest',
       ...(payload.secret ? { secret: payload.secret } : {}),
     })
+    // H5: a v2 payload names the recipe's owner — record provenance
+    // now, so the H4 gate refuses to publish or QR-share this copy
+    // onward. A v1 payload names nobody: the copy stays ungated until
+    // the host re-shares (v2) and this device re-joins. The write is
+    // inside the try: a corrupt provenance store fails the join
+    // closed (teardown above) rather than landing an ungated copy.
+    if (payload.ownerDid !== undefined) {
+      recordReceivedProvenance(
+        payload.recipeId,
+        {
+          ownerDid: payload.ownerDid,
+          ownerName: '',
+          recipeId: payload.recipeId,
+          receivedAt: new Date().toISOString(),
+        },
+        opts.kv ?? secretKv,
+      )
+    }
   } catch (e) {
     if (!hadShare) {
       // Provider teardown never throws (leaveShare); the doc wipe is
@@ -671,7 +766,7 @@ export function parseSharePayload(text: string): SharePayload {
   if (
     typeof obj !== 'object' ||
     obj === null ||
-    o?.v !== 1 ||
+    (o?.v !== 1 && o?.v !== 2) ||
     typeof o.room !== 'string' ||
     !o.room ||
     typeof o.signaling !== 'string' ||
@@ -680,6 +775,16 @@ export function parseSharePayload(text: string): SharePayload {
     !o.recipeId ||
     typeof o.title !== 'string'
   ) {
+    throw new Error('That code is not a valid Longtable share invitation.')
+  }
+  // H5: v2 carries the owner's DID (non-empty string, required — a
+  // v2 payload without one is forged or corrupted); v1 carries none
+  // (a v1 payload WITH one is a shape no build mints — same verdict).
+  if (o.v === 2) {
+    if (typeof o.ownerDid !== 'string' || !o.ownerDid) {
+      throw new Error('That code is not a valid Longtable share invitation.')
+    }
+  } else if (o.ownerDid !== undefined) {
     throw new Error('That code is not a valid Longtable share invitation.')
   }
   // Sec L3: the envelope is schema-checked too — an unknown top-level
@@ -695,6 +800,7 @@ export function parseSharePayload(text: string): SharePayload {
     'snapshot',
     'secret',
     'upgradedFromLegacy',
+    'ownerDid',
   ])
   for (const key of Object.keys(o)) {
     if (!knownKeys.has(key)) {

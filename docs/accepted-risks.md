@@ -89,3 +89,74 @@ The full statement is in
 [public-protocol.md](public-protocol.md#the-two-signatures) and in the
 code at `appview/device-signature.mjs` (`canonicalRecipeHashHex`) and
 `src/public/publish.ts` (`canonicalRecipeHash`).
+
+## rel NEW-L21 — Yjs history retains deleted shelf payload bytes (accepted residual)
+
+`unpublishShare` deletes a recipe's payload, envelope, and manifest
+entries from a friend's shelf doc — but Yjs keeps deleted items in
+the doc's update log, so a peer holding pre-delete shelf state can
+still extract the (encrypted) payload bytes, and the recipe key in
+the envelope sealed to them still decrypts it.
+
+Why accepted: rotating the key on unshare would change nothing for
+that peer — they already hold the old key, and there is nobody left
+to republish a new key to (unshare means nobody gets the recipe
+anymore; the key record is dropped). The protection that does apply
+is the signed tombstone (friends' copies are recalled on next sync)
+plus the re-key on unfriend / de-authorize for the paths that keep
+other recipients. In effect this residual is the same statement the
+app already makes about delivered copies: a copy a friend already
+received stays readable on their device; unsharing stops new
+versions, not what's already been delivered.
+
+What would change it: nothing short of never letting the shelf doc
+itself hold payload bytes — a different transport, not a fix in the
+unshare path. The code says so at `src/friends/shelf.ts`
+(`unpublishShare`).
+
+## rel NEW-L23 — Corrupt hub registry never runs the legacy-hub migration (accepted residual)
+
+When the hub registry is damaged — unparseable JSON, or a value with
+no valid hub entry at all — `loadRegistry` returns the seeded default
+hub without running `migrateLegacyDefaultHub`. A device in that state
+must re-enter its hubs by hand; the migration never fires for it, and
+the burned pre-scrub TURN credential sitting in the quarantined bytes
+is never scrubbed by the migration.
+
+Why accepted: migration against the quarantined bytes is not
+possible. Unparseable JSON has no entries to migrate, and entries
+that fail validation fail it for reasons the migration (an id / name /
+credential rename) cannot repair — a genuine legacy entry passes
+validation, so it never reaches the discard branch in the first
+place. The quarantined bytes are inert: they are never read as
+configuration and never sent anywhere, and discarding them heals to
+the seeded default. The burned credential itself is already rotated
+server-side, so its presence in inert local bytes is not a live
+exposure.
+
+What would change it: a salvage parser for damaged registry JSON —
+rejected as unsound (a half-parsed registry cannot be trusted to say
+which entries are the user's). The code says so at
+`src/hubs/hubs.ts` (`loadRegistry`).
+
+## sec N-L8 — `channelVersion` is advisory and unsigned (accepted residual)
+
+The pairing hello's `channelVersion` (S8: 2 = DID-bound rooms/docs)
+is not covered by the hello signature, so a peer holding the
+pairSecret can omit it and land in the pairId-only legacy channel —
+defeating the DID-bound isolation for their own pairing. The S8
+backstop is opt-in by the peer, not enforced by the inviter.
+
+Why accepted: the downgrade lands the peer exactly where a pre-fix
+build would have put them — the legacy derivation, no worse than
+before the fix — and it cannot forge a pairing (the hello signature
+still proves possession of the pair secret). Enforcing v2 would break
+pairing with every pre-fix build still in the field, for a threat
+(the peer attacking their own pairing's isolation) the design does
+not defend against: the peer already holds the pairSecret, which is
+the only thing the legacy channel trusts.
+
+What would change it: requiring v2 for new pairings after a legacy
+sunset — a behavior change, parked as a follow-up, not built. The
+code says so at `src/friends/friends.ts` (`Hello.channelVersion`).
+
