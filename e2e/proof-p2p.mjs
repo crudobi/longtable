@@ -80,10 +80,47 @@ async function backToList(driver) {
   }
 }
 
-function signaling(action) {
+// Port probe: a plain TCP connect tells us whether anything still
+// listens on :4444 (the signaling port).
+function portOpen(port, ms = 1000) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1')
+    s.on('connect', () => { s.destroy(); resolve(true) })
+    s.on('error', () => resolve(false))
+    s.setTimeout(ms, () => { s.destroy(); resolve(false) })
+  })
+}
+
+// Kill-step guard: fail the step if signaling will not die, instead
+// of passing a vacuous partition.
+async function waitForSignalingDown(timeoutMs = 10000) {
+  const t0 = Date.now()
+  for (;;) {
+    if (!(await portOpen(4444, 500))) return
+    if (Date.now() - t0 > timeoutMs) throw new Error('signaling still listening on :4444 after kill')
+    await new Promise((r) => setTimeout(r, 500))
+  }
+}
+
+async function signaling(action) {
   // action: 'kill' | 'start'
   if (action === 'kill') {
-    execFileSync('tmux', ['kill-session', '-t', SIGNAL_TMUX], { stdio: 'ignore' });
+    // Root-cause fix for the f93743f CI failure (4/4 p2p attempts):
+    // killing the tmux session is not the same as killing the listener.
+    // A previous run's signaling node can outlive its tmux session (the
+    // session's server socket went away while node kept :4444 — orphan
+    // PID 1097543, started 06:53:42 in the 3ab5568 run, still answering
+    // /health at 07:19). Provision then reports "already up" from the
+    // bare port check and never creates a session, so this kill threw
+    // "can't find session" and the partition step failed — while the
+    // orphan kept serving, which would also have made the partition
+    // itself vacuous. Kill the session if present, then kill whatever
+    // still listens on :4444, and VERIFY the port is actually closed
+    // before returning: the partition gate needs signaling truly down.
+    // This strengthens the gate; it does not weaken it.
+    try { execFileSync('tmux', ['kill-session', '-t', SIGNAL_TMUX], { stdio: 'ignore' }); } catch { /* already dead */ }
+    try { execFileSync('fuser', ['-k', '4444/tcp'], { stdio: 'ignore' }); } catch { /* nothing listening */ }
+    await waitForSignalingDown()
   } else {
     try { execFileSync('tmux', ['kill-session', '-t', SIGNAL_TMUX], { stdio: 'ignore' }); } catch { /* already dead */ }
     execFileSync('tmux', ['new', '-s', SIGNAL_TMUX, '-d', SIGNAL_CMD], { stdio: 'ignore' });
@@ -228,7 +265,7 @@ try {
     await driverB.deleteSession().catch(() => undefined);
     driverA = driverB = null;
     forceStop(A); forceStop(B);
-    signaling('kill');
+    await signaling('kill');
     await new Promise((r) => setTimeout(r, 2000));
     return 'no peer connection possible';
   });
@@ -282,7 +319,7 @@ try {
 
   // 6. Heal: restart signaling, relaunch apps, wait for sync
   await step('heal partition, wait for sync', async () => {
-    signaling('start');
+    await signaling('start');
     await waitForSignaling();
     await driverA.deleteSession().catch(() => undefined);
     await driverB.deleteSession().catch(() => undefined);

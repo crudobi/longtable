@@ -233,7 +233,19 @@ ensure_fixture() {
 }
 
 ensure_signaling() {
-  if port_listening 4444; then say "signaling: already up"; return 0; fi
+  if port_listening 4444; then
+    if tmux has-session -t lt-signaling 2>/dev/null; then say "signaling: already up"; return 0; fi
+    # Port up but no session: a previous run's node outlived its tmux
+    # session (orphaned server socket) and still holds :4444. A bare
+    # "already up" here would leave the next proof with no session to
+    # kill (f93743f: proof-p2p failed 4/4 at the partition kill).
+    # Reclaim the port, then fall through and start a managed session.
+    say "signaling: port up but session gone (orphan) — reclaiming :4444"
+    fuser -k 4444/tcp 2>/dev/null || true
+    local j
+    for j in $(seq 1 20); do port_listening 4444 || break; sleep 0.5; done
+    if port_listening 4444; then say "ERROR: signaling orphan would not die" >&2; return 1; fi
+  fi
   # The signaling server is a standalone subpackage (@longtable/signaling,
   # depends on `ws`). A cold box — or a checkout whose node_modules was
   # wiped — has no signaling/node_modules, and node then dies instantly
