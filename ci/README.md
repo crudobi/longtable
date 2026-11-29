@@ -513,6 +513,11 @@ audit of the secret holders:
   `pds-data/` (PDS repo data — keys by design, not a config/log
   surface). Anything else holding a credential literal makes the
   run dirty.
+  Also excluded, by user decision 2026-11-28 (1a):
+  `longtable-history-backup-20261015.bundle` (pre-scrub backup,
+  box-only) and `history-scan-mirror/` (the scan's own git mirror) —
+  the file-level ops scan must never read either. The mirror still
+  serves as the git repo for the --rev history pass.
 - **Mode audit:** every holder present must be 0600; a holder with
   wider mode is dirty (the D3 logs were 0644). A missing holder is
   logged and skipped, not a leak.
