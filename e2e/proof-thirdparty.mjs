@@ -145,10 +145,13 @@ async function main() {
     step('app: recipe created', true, TITLE)
 
     // Flip public: with no session the app opens publishing settings.
-    // Going public asks for confirmation first (M-K); confirm on the
-    // user's behalf — same pattern as proof-friends' unfriend leg.
-    await evalJs('window.confirm = () => true')
+    // Going public asks for confirmation first (M-K) once signed in;
+    // confirm on the user's behalf in the in-app dialog (Wave 7, U-L4:
+    // no longer a native window.confirm()). The confirm comes first
+    // even with no session — only after confirming does the app
+    // discover there is no session and open settings instead.
     await (await $('[data-testid="visibility-public"]')).click()
+    await (await $('[data-testid="confirm-ok"]')).click()
     await (await $('[data-testid="field-pds-url"]')).waitForExist({ timeout: 20000 })
     await (await $('[data-testid="field-pds-url"]')).setValue(PDS_EMU)
     await (await $('[data-testid="field-handle"]')).setValue(AUTHOR.handle)
@@ -166,6 +169,7 @@ async function main() {
 
     // Publish for real this time.
     await (await $('[data-testid="visibility-public"]')).click()
+    await (await $('[data-testid="confirm-ok"]')).click()
     const found = await pollUntil(async () => {
       const res = await fetch(`${APPVIEW}/author/${encodeURIComponent(AUTHOR.did)}`)
       if (!res.ok) return null

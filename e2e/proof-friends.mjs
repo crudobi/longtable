@@ -396,13 +396,15 @@ async function main() {
 
     // ---- UNFRIEND LEG ----------------------------------------------------
     await openFriends(A)
-    await evalJs(A, 'window.confirm = () => true')
     const items = await A.$$('[data-testid="friend-item"]')
     let unfriended = false
     for (const item of items) {
       const text = await item.getText()
       if (text.includes('Gus')) {
         await (await item.$('[data-testid="unfriend-friend"]')).click()
+        // Wave 7 (U-L4): unfriend asks in an in-app dialog now, not a
+        // native window.confirm() — confirm it explicitly.
+        await (await A.$('[data-testid="confirm-ok"]')).click()
         unfriended = true
         break
       }

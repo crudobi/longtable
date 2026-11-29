@@ -355,11 +355,11 @@ async function main() {
     await sleep(600)
 
     // Going public asks for confirmation first (M-K); the harness
-    // confirms on the user's behalf — same pattern as proof-friends'
-    // unfriend leg.
-    await evalJs(A, 'window.confirm = () => true')
+    // confirms on the user's behalf in the in-app dialog (Wave 7,
+    // U-L4: no longer a native window.confirm()).
     const t0 = Date.now()
     await (await A.$('[data-testid="visibility-public"]')).click()
+    await (await A.$('[data-testid="confirm-ok"]')).click()
     // Wait for THIS run's publish to land in the registry FIRST, then
     // search for that exact (did, rkey). The old order searched by
     // name alone, and the AppView index persists across runs: a stale

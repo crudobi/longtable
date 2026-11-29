@@ -316,12 +316,9 @@ async function main() {
   await step('offline: delete "Offline Soup v2"', async () => {
     await openRecipeCard('Offline Soup v2');
     await (await el('[data-testid="delete-recipe"]')).click();
-    // window.confirm() -> native Android dialog; handle in NATIVE_APP context.
-    await driver.switchContext('NATIVE_APP');
-    const ok = await $d('//*[@text="OK"]');
-    await ok.waitForExist({ timeout: 10000 });
-    await ok.click();
-    await switchToWebview();
+    // Wave 7 (U-L4): delete confirm is an in-app dialog now, not a
+    // native window.confirm() — no context switch, just confirm it.
+    await (await el('[data-testid="confirm-ok"]')).click();
     await el('[data-testid="recipe-list"]');
     const t = await bodyText();
     assert(!t.includes('Offline Soup'), 'deleted recipe still listed');
