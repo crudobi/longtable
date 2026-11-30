@@ -280,9 +280,17 @@ function checkChildEntries() {
 // otherwise anyone with the (effectively public) credential can allocate
 // relays to internal addresses. coturn's denied-peer-ip takes address
 // RANGES (lo-hi), not CIDRs, hence the spelled-out bounds.
+// Q20 carve-out (2026-11-29): exactly 10.0.2.0/24 - the Android emulator
+// subnet (emulators are 10.0.2.15/10.0.2.17) - is NOT denied, so the relay
+// can proxy emulator-to-emulator in CI. The 10/8 range is split around it
+// (10.0.0.0-10.0.1.255 and 10.0.3.0-10.255.255.255); every other address
+// in 10/8 stays denied, and the LAN (192.168.0.0/16) stays denied. An
+// allowed-peer-ip line alone cannot express this: denied wins over
+// allowed in coturn, so the denied range itself must be split.
 const DENIED_PEER_RANGES = [
   '0.0.0.0-0.255.255.255', // 0.0.0.0/8
-  '10.0.0.0-10.255.255.255', // 10.0.0.0/8
+  '10.0.0.0-10.0.1.255', // 10.0.0.0/23 - 10/8 below the 10.0.2.0/24 carve-out
+  '10.0.3.0-10.255.255.255', // 10.0.3.0/24 and up - 10/8 above the carve-out
   '100.64.0.0-100.127.255.255', // 100.64.0.0/10 (CGNAT)
   '127.0.0.0-127.255.255.255', // 127.0.0.0/8 (loopback)
   '169.254.0.0-169.254.255.255', // 169.254.0.0/16 (link-local)
