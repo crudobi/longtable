@@ -26,6 +26,9 @@ hub/hub.mjs	^172\.16\.0\.0$
 hub/hub.mjs	^172\.31\.255\.255$
 hub/hub.mjs	^192\.168\.0\.0$
 hub/hub.mjs	^192\.168\.255\.255$
+# Q20 carve-out (2026-11-29): the 10/8 split adds two more endpoints (audit b2).
+hub/hub.mjs	^10\.0\.1\.255$
+hub/hub.mjs	^10\.0\.3\.0$
 # TURN deny-list ranges in e2e/run-fleet.sh (Wave 4 merge fixup,
 # 2026-11-21): the test-rig TURN relay's denied-peer-ip list (M17) is
 # the SAME ranges as hub/hub.mjs DENIED_PEER_RANGES above (audit b2) —
