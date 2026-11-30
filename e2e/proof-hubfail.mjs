@@ -126,6 +126,63 @@ function tcpConnectable(port) {
   })
 }
 
+// Q20 - pairing precondition: hub signaling must be up BEFORE the invite
+// is minted. The fleet does not supervise the hub supervisors
+// (run-fleet.sh ensure_services starts Appium, the standalone signaling
+// server, TURN, testnet and AppView - but never hub-a / hub-b), and the
+// supervisors die silently (SIGTERM mystery, Q2) with nothing
+// restarting them. The pairing rendezvous on the hubs ONLY (invite +
+// registry signaling URLs), so with the hubs down the providers connect
+// to no signaling server at all: no hello sync, both sides poll the
+// full 90 s and time out - a failure that looks like pairing but is
+// really the environment (proven live 2026-11-29: eef2a82 attempt 1,
+// 4445/4446 closed -> 95.1 s timeout; retry with the hubs up -> 3.4 s
+// pass, same code/APK/emulators). Verifying here makes a dead hub a
+// fast, correctly-attributed precondition failure instead of a 90 s
+// timeout, and restarting it makes the attempt self-healing.
+// The restart is safe here: proof-hubfail needs only signaling
+// (pairing + shelf sync + failover); it does not use the hub testnet
+// accounts (proof-public already passed) and the stages after it do
+// not use the testnet either.
+function hubSignalingHealthy(port) {
+  try {
+    const out = execFileSync('curl', ['-sk', '--max-time', '5', `https://127.0.0.1:${port}/health`], {
+      encoding: 'utf8',
+      timeout: 10000,
+    }).trim()
+    return JSON.parse(out)?.ok === true
+  } catch {
+    return false
+  }
+}
+
+async function ensureHubSignaling() {
+  for (const [hub, dir] of [[HUB_A, HUB_A_DIR], [HUB_B, HUB_B_DIR]]) {
+    if (hubSignalingHealthy(hub.signalingPort)) {
+      console.log(`pairing: ${hub.name} signaling healthy (:${hub.signalingPort})`)
+      continue
+    }
+    console.log(`pairing: ${hub.name} signaling DOWN (:${hub.signalingPort}) - restarting the hub before pairing`)
+    hubCtl(dir, 'stop')
+    hubCtl(dir, 'start')
+    const t0 = Date.now()
+    let ok = false
+    while (Date.now() - t0 < 60_000) {
+      await sleep(2000)
+      if (hubSignalingHealthy(hub.signalingPort)) {
+        ok = true
+        break
+      }
+    }
+    if (!ok) {
+      throw new Error(
+        `${hub.name} signaling unreachable on :${hub.signalingPort} after restart - environment failure, not a pairing failure`,
+      )
+    }
+    console.log(`pairing: ${hub.name} signaling back up (:${hub.signalingPort})`)
+  }
+}
+
 async function makeSession(udid) {
   const driver = await remote({
     hostname: '127.0.0.1',
@@ -745,6 +802,7 @@ async function main() {
     // ---- Pair A<->B via hub A -----------------------------------------
     await openFriends(A)
     await setName(A, 'Olga')
+    await ensureHubSignaling()
     let invite = await createInvite(A)
     console.log('pairing: attempt 1 invite minted')
     const pairingT0 = Date.now()
@@ -795,6 +853,7 @@ async function main() {
       // invite is still displayed would return the dead invite.
       await closeFriends(A)
       await openFriends(A)
+      await ensureHubSignaling()
       invite = await createInvite(A)
       console.log('pairing: attempt 2 invite minted; retrying with a fresh invite')
       await joinWith(B, invite, A, 'A')
