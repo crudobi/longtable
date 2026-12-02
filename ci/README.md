@@ -549,6 +549,13 @@ audit of the secret holders:
   the debug bundle inlines the dev TURN credential at build time, so
   a kept-after-red worktree would re-dirty the pass on every run.
   The release gates remain the boundary for shipped artifacts.)
+  Also excluded, by user decision 2026-12-02:
+  binary disk images (`*.img*`), database files (`*.db`, `*.sqlite*`),
+  and compressed archives (`*.xz`, `*.gz`). `grep -a` treats a
+  newline-less binary as one giant line, so the 39G `sda2.img` drove
+  the scan to ~37-39G RSS and past the 60-min timeout on 2026-12-02.
+  A credential literal inside such a file is not detectable by `grep`
+  in any case; text logs remain scanned.
 - **Mode audit:** every holder present must be 0600; a holder with
   wider mode is dirty (the D3 logs were 0644). A missing holder is
   logged and skipped, not a leak.

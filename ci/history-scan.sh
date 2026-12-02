@@ -59,7 +59,14 @@
 # the debug bundle inlines the dev TURN credential at build time, so
 # a kept-after-red worktree would re-dirty the pass on every run.
 # The release gates remain the boundary for shipped artifacts.)
-# Reproduce: the ops invocation below carries all three --exclude globs;
+# EXCLUDED from the ops pass (2026-12-02, user decision): binary disk
+# images (*.img*), database files (*.db, *.sqlite*), and compressed
+# archives (*.xz, *.gz). grep -a treats a newline-less binary as one
+# giant line, so the 39G sda2.img drove the scan to ~37-39G RSS and
+# past the 60-min timeout on 2026-12-02. A credential literal inside
+# such a file is not detectable by grep in any case (compressed bytes
+# / binary blob); text logs remain scanned.
+# Reproduce: the ops invocation below carries the --exclude globs;
 # the standalone ops scan uses the same three globs (see ci/README.md).
 # A missing baseline is NEVER silently re-established: deleting the
 # baseline plus introducing a leak would otherwise make the leak
@@ -271,6 +278,8 @@ ops_rc=0
   --exclude '*longtable-history-backup-20261015.bundle' \
   --exclude '*history-scan-mirror/*' \
   --exclude '*longtable-ci/work/wt/*' \
+  --exclude '*.img*' --exclude '*.db' --exclude '*.sqlite*' \
+  --exclude '*.xz' --exclude '*.gz' \
   "$OPS_DIR" > "$OPS_SCAN_OUT" 2>&1 || ops_rc=$?
 [ "$ops_rc" = 2 ] && { echo "history-scan: ops scan config error; aborting" >&2; exit 2; }
 grep -E ':(secret|secret-binary)$' "$OPS_SCAN_OUT" | sort -u > "$TMP/ops_hitlines" || true
