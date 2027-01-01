@@ -3,6 +3,7 @@
  * Each describe pins one finding's fix. Fixtures are synthetic; no
  * network (fetch is stubbed), no real secrets.
  */
+import 'fake-indexeddb/auto'
 import { describe, expect, it, vi } from 'vitest'
 import {
   fetchRemotePhotos,
@@ -416,5 +417,168 @@ describe('L6: binding hint fallback and did:web sanitization', () => {
     const ok = await resolveAuthorPdsUrlDetailed('did:web:example.com:users:alice', fetchFn)
     expect(fetched).toEqual(['https://example.com/users/alice/.well-known/did.json'])
     expect(ok.status).toBe('unavailable') // doc id mismatch in this stub
+  })
+})
+
+import { getOrCreateIdentity, restoreIdentitySecret } from '../identity/identity'
+import { memoryStore } from '../store/recipes'
+import { createRepo } from '../store/repo'
+import {
+  collectBackup,
+  createEncryptedBackup,
+  restoreBackup,
+} from '../backup/backup'
+import { addHub, listHubs, HUBS_KEY } from '../hubs/hubs'
+import { loadSession, saveSession, APPVIEW_URL_KEY } from '../public/atproto'
+import {
+  loadLocalApiSettings,
+  saveLocalApiSettings,
+} from '../localapi/settings'
+import {
+  resetSecretStoreForTests,
+  secretKv,
+  type LocalStore,
+  type SecretBackend,
+} from '../secrets/secretStore'
+
+describe('M9: restore is a full replace (no mixed identity)', () => {
+  const PASS = 'correct horse battery staple backup'
+  let repoCounter = 0
+  const makeRepo = () => createRepo(`longtable-wave4-m9-${++repoCounter}`)
+
+  async function sourceBackup() {
+    const kv = memoryStore()
+    const repo = makeRepo()
+    const identity = await getOrCreateIdentity(kv)
+    addHub(
+      {
+        name: 'Source hub',
+        signalingUrl: 'wss://hub.example:4444',
+        appviewUrl: 'https://hub.example:3210',
+        pdsUrl: 'https://hub.example:2583',
+        turnUrl: 'turn:hub.example:3478',
+        turnUsername: 'longtable',
+        turnCredential: 'synthetic-turn-credential',
+      },
+      kv,
+    )
+    kv.setItem(APPVIEW_URL_KEY, 'https://hub.example:3210')
+    const plain = await collectBackup(repo, kv, identity)
+    return { identity, plain, fileText: await createEncryptedBackup(plain, PASS) }
+  }
+
+  function seedTarget(kv: ReturnType<typeof memoryStore>) {
+    saveSession(
+      {
+        did: 'did:plc:otheraccount',
+        handle: 'other.example',
+        pdsUrl: 'https://other.example',
+        accessJwt: 'synthetic-access',
+        refreshJwt: 'synthetic-refresh',
+      },
+      kv,
+    )
+    saveLocalApiSettings(
+      { enabled: true, port: 17337, token: 'synthetic-token' },
+      kv,
+    )
+    addHub(
+      {
+        name: 'Target hub',
+        signalingUrl: 'wss://target.example:4444',
+        appviewUrl: 'https://target.example:3210',
+        pdsUrl: 'https://target.example:2583',
+      },
+      kv,
+    )
+    kv.setItem(APPVIEW_URL_KEY, 'https://target.example:3210')
+  }
+
+  it('clears session + local API, replaces hubs + AppView URL', { timeout: 30_000 }, async () => {
+    const { identity, fileText } = await sourceBackup()
+    const kv = memoryStore()
+    seedTarget(kv)
+    const report = await restoreBackup(makeRepo(), kv, fileText, PASS)
+    expect(report.did).toBe(identity.did)
+    // The previous identity's login and API token are gone.
+    expect(loadSession(kv)).toBeNull()
+    expect(loadLocalApiSettings(kv)).toEqual({
+      enabled: false,
+      port: 17337,
+      token: '',
+    })
+    // Hubs + AppView override are the backup's, not the target's.
+    expect(listHubs(kv).map((h) => h.name)).toContain('Source hub')
+    expect(listHubs(kv).map((h) => h.name)).not.toContain('Target hub')
+    expect(kv.getItem(APPVIEW_URL_KEY)).toBe('https://hub.example:3210')
+    expect(report.hubs).toBeGreaterThan(0)
+  })
+
+  it('old backup without hub/AppView fields clears them to defaults', { timeout: 30_000 }, async () => {
+    const { plain } = await sourceBackup()
+    const oldPlain = { ...plain, hubs: undefined, appviewUrl: undefined }
+    const fileText = await createEncryptedBackup(oldPlain, PASS)
+    const kv = memoryStore()
+    seedTarget(kv)
+    const report = await restoreBackup(makeRepo(), kv, fileText, PASS)
+    expect(report.hubs).toBe(0)
+    expect(loadSession(kv)).toBeNull()
+    expect(kv.getItem(HUBS_KEY)).toBeNull()
+    expect(listHubs(kv).map((h) => h.name)).toEqual(['Local dev hub'])
+    expect(kv.getItem(APPVIEW_URL_KEY)).toBeNull()
+  })
+
+  it('rollback flushes secrets before reporting (delayed Keystore)', { timeout: 30_000 }, async () => {
+    const { fileText } = await sourceBackup()
+    // Delayed fake Keystore: without the rollback flush, the backend
+    // would still lag the rolled-back values when restore rejects.
+    const backendMap = new Map<string, string>()
+    const backend: SecretBackend = {
+      isAvailable: async () => true,
+      get: async (k) => backendMap.get(k) ?? null,
+      set: async (k, v) => {
+        await new Promise((r) => setTimeout(r, 30))
+        backendMap.set(k, v)
+      },
+      remove: async (k) => {
+        await new Promise((r) => setTimeout(r, 30))
+        backendMap.delete(k)
+      },
+      keys: async () => [...backendMap.keys()],
+    }
+    const localMap = new Map<string, string>()
+    const local: LocalStore = {
+      getItem: (k) => localMap.get(k) ?? null,
+      setItem: (k, v) => void localMap.set(k, v),
+      removeItem: (k) => void localMap.delete(k),
+    }
+    resetSecretStoreForTests(backend, local)
+    const other = await identityFromSeed(new Uint8Array(32).fill(61))
+    await restoreIdentitySecret(u8ToBase64(other.secretKey), secretKv)
+    seedTarget(secretKv as ReturnType<typeof memoryStore>)
+    // Fail the first identity write of the write phase (wipe done).
+    let identityWrites = 0
+    const failingKv = {
+      getItem: (k: string) => secretKv.getItem(k),
+      setItem: (k: string, v: string) => {
+        if (k === 'longtable:identity-secret' && ++identityWrites === 1) {
+          throw new Error('simulated Keystore failure')
+        }
+        secretKv.setItem(k, v)
+      },
+      removeItem: (k: string) => secretKv.removeItem(k),
+    }
+    await expect(
+      restoreBackup(makeRepo(), failingKv, fileText, PASS),
+    ).rejects.toThrow(/previous data was put back/)
+    // Rollback already durable in the (delayed) backend: identity,
+    // session, and hubs are the pre-restore values, not the backup's.
+    expect(backendMap.get('longtable:identity-secret')).toBe(
+      u8ToBase64(other.secretKey),
+    )
+    expect(backendMap.get('longtable:atproto-session')).toContain(
+      'did:plc:otheraccount',
+    )
+    expect(backendMap.get(HUBS_KEY)).toContain('Target hub')
   })
 })

@@ -86,11 +86,27 @@
  *   entries for recipes restored under the same ids stay valid),
  *   while a field that is present replaces that store wholesale.
  *
- * NOT in the backup (deliberate, documented in docs/backup.md): hub
- * configuration (re-enterable), the ATProto publishing session (a login,
- * re-created by signing in), public PDS records (they live on the PDS,
- * not on the device), the local API settings (incl. its token), and
- * the stable Yjs client id (device-local, regenerable).
+ * M9 (2026-12-31 review) — restore is a FULL replace, including
+ * the stores outside the payload: hub configuration and the
+ * AppView URL are IN the backup (hub TURN credentials ride inside
+ * the encrypted file, exactly as they ride in a hub invite link;
+ * restoring another device's hubs is the device-migration case a
+ * backup exists for) and replace the local registry wholesale.
+ * The ATProto publishing session and the local API settings are
+ * deliberately NOT in the backup (a login is re-created by signing
+ * in; an API token must not silently re-enable on a new device) —
+ * so restore CLEARS both instead of leaving the previous identity's
+ * session/token live beside the restored identity (the mixed-
+ * identity state M9 found). An old backup without the hub/AppView
+ * fields clears them to defaults for the same reason. The
+ * pre-restore snapshot covers all four keys, and rollback flushes
+ * the secret store before reporting, so a kill after a "clean
+ * rollback" cannot leave the half-restored identity durable.
+ *
+ * NOT in the backup (deliberate, documented in docs/backup.md):
+ * the ATProto publishing session, public PDS records (they live on
+ * the PDS, not on the device), the local API settings (incl. its
+ * token), and the stable Yjs client id (device-local, regenerable).
  */
 import * as Y from 'yjs'
 import sodium from 'libsodium-wrappers'
@@ -109,7 +125,22 @@ import { VAULT_KEY, loadVault, saveVault, type KeyVault } from '../friends/shelf
 import { SHARES_KEY, destroyAllShareProviders, listShares, roomForRecipe, saveShares, type ShareRecord } from '../p2p/share'
 import { DEVICE_PINS_KEY, loadDevicePins, saveDevicePins, type DevicePins } from '../public/binding'
 import { PUBLICATIONS_KEY, loadPublications, savePublications } from '../public/publish'
-import type { Publication } from '../public/atproto'
+import {
+  APPVIEW_URL_KEY,
+  clearSession,
+  SESSION_KEY,
+  type Publication,
+} from '../public/atproto'
+import {
+  getActiveHub,
+  HUBS_KEY,
+  listHubs,
+  type HubConfig,
+  type HubRegistry,
+} from '../hubs/hubs'
+import { isSafeEndpointUrl } from '../hubs/endpointUrls'
+import { LOCAL_API_SETTINGS_KEY } from '../localapi/settings'
+import { flushSecrets } from '../secrets/secretStore'
 import { PROVENANCE_KEY, loadProvenance, saveProvenance, type ReceivedProvenance } from '../friends/provenance'
 import {
   clearCorruptStore,
@@ -160,6 +191,7 @@ export const BACKUP_MAX_USED_INVITES = 10_000
 export const BACKUP_MAX_PENDING_REVOCATIONS = 1_000
 export const BACKUP_MAX_DEVICE_PIN_ACCOUNTS = 1_000
 export const BACKUP_MAX_PROVENANCE_ENTRIES = 10_000
+export const BACKUP_MAX_HUBS = 50
 
 export class BackupError extends Error {
   constructor(message: string) {
@@ -242,6 +274,17 @@ export interface BackupPlaintextV1 {
   provenance?: Record<string, ReceivedProvenance>
   /** Recipe count + index checksum, verified on restore. */
   manifest?: BackupManifest
+  /**
+   * Hub registry (M9): replaces the local registry wholesale on
+   * restore. Absent in old backups — restore then clears hubs to
+   * the seeded default rather than keeping the previous identity's.
+   */
+  hubs?: HubRegistry
+  /**
+   * Saved AppView URL override (M9), or null when none was saved.
+   * Absent in old backups — restore clears the override.
+   */
+  appviewUrl?: string | null
 }
 
 export interface RestoreReport {
@@ -263,6 +306,8 @@ export interface RestoreReport {
   droppedReceived: number
   /** Publication entries dropped (recipe missing from the backup). */
   droppedPublications: number
+  /** Hubs restored from the backup (0 = cleared to the default). */
+  hubs: number
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -834,6 +879,77 @@ export async function validateBackupPlaintext(plain: unknown): Promise<BackupPla
       provenance[localId] = prov as unknown as ReceivedProvenance
     }
   }
+  // Hub registry + AppView URL (M9; absent in old backups). When
+  // present, every hub must be well-formed with safe endpoint URLs
+  // — a crafted backup must not plant a plaintext-remote hub that
+  // later receives a JWT.
+  let hubs: HubRegistry | undefined
+  if (plain.hubs !== undefined) {
+    if (
+      !isRecord(plain.hubs) ||
+      !Array.isArray(plain.hubs.hubs) ||
+      typeof plain.hubs.activeId !== 'string'
+    ) {
+      throw new BackupError('That backup file is damaged: its hub list is malformed.')
+    }
+    if (plain.hubs.hubs.length > BACKUP_MAX_HUBS) {
+      throw new BackupError('That backup file is damaged: its hub list has too many entries.')
+    }
+    const seenHubIds = new Set<string>()
+    const cleanHubs: HubConfig[] = plain.hubs.hubs.map((raw, i) => {
+      const where = `hub ${i + 1}`
+      if (
+        !isRecord(raw) ||
+        !isNonEmptyString(raw.id) ||
+        typeof raw.name !== 'string' ||
+        !isNonEmptyString(raw.signalingUrl) ||
+        !isNonEmptyString(raw.appviewUrl) ||
+        !isNonEmptyString(raw.pdsUrl)
+      ) {
+        throw new BackupError(`That backup file is damaged: ${where} is malformed.`)
+      }
+      if (seenHubIds.has(raw.id)) {
+        throw new BackupError(`That backup file is damaged: hub id ${raw.id} appears twice.`)
+      }
+      seenHubIds.add(raw.id)
+      for (const key of ['stunUrl', 'turnUrl', 'turnUsername', 'turnCredential', 'plcUrl'] as const) {
+        if (raw[key] !== undefined && typeof raw[key] !== 'string') {
+          throw new BackupError(`That backup file is damaged: ${where} is malformed.`)
+        }
+      }
+      if (
+        !isSafeEndpointUrl(raw.signalingUrl, 'ws') ||
+        !isSafeEndpointUrl(raw.appviewUrl, 'http') ||
+        !isSafeEndpointUrl(raw.pdsUrl, 'http') ||
+        (typeof raw.plcUrl === 'string' &&
+          raw.plcUrl !== '' &&
+          !isSafeEndpointUrl(raw.plcUrl, 'http'))
+      ) {
+        throw new BackupError(
+          `That backup file is damaged: ${where} has an unsafe endpoint URL.`,
+        )
+      }
+      return raw as unknown as HubConfig
+    })
+    const rawActiveId = (plain.hubs as unknown as HubRegistry).activeId
+    hubs = {
+      hubs: cleanHubs,
+      activeId: cleanHubs.some((h) => h.id === rawActiveId)
+        ? rawActiveId
+        : (cleanHubs[0]?.id ?? ''),
+    }
+  }
+  let appviewUrl: string | null | undefined
+  if (plain.appviewUrl !== undefined) {
+    if (
+      plain.appviewUrl !== null &&
+      (typeof plain.appviewUrl !== 'string' ||
+        !isSafeEndpointUrl(plain.appviewUrl, 'http'))
+    ) {
+      throw new BackupError('That backup file is damaged: its AppView URL is malformed.')
+    }
+    appviewUrl = plain.appviewUrl
+  }
   // Manifest (absent in v0.3.0-format backups): when present, the
   // count must equal the recipes list and the checksum must match the
   // ids actually in the backup — a backup that silently dropped
@@ -879,6 +995,8 @@ export async function validateBackupPlaintext(plain: unknown): Promise<BackupPla
     ...(devicePins !== undefined ? { devicePins } : {}),
     ...(provenance !== undefined ? { provenance } : {}),
     ...(manifest !== undefined ? { manifest } : {}),
+    ...(hubs !== undefined ? { hubs } : {}),
+    ...(appviewUrl !== undefined ? { appviewUrl } : {}),
   }
 }
 
@@ -935,9 +1053,18 @@ export async function collectBackup(
   // restore. Refuse instead, and say which store is damaged; the user
   // restores from an older backup (or re-pairs) first. The loads above
   // are what detect the damage, so the registry is accurate here.
-  const damaged = [FRIENDS_KEY, VAULT_KEY, SHARES_KEY, RECEIVED_KEY, PUBLICATIONS_KEY].filter(
-    isStoreCorrupt,
-  )
+  // M9: hubs ride in the backup now — a corrupt registry must fail
+  // closed here too, not back up the seeded default over the user's
+  // configured hubs. listHubs is the load that detects the damage.
+  const hubList = listHubs(kv)
+  const damaged = [
+    FRIENDS_KEY,
+    VAULT_KEY,
+    SHARES_KEY,
+    RECEIVED_KEY,
+    PUBLICATIONS_KEY,
+    HUBS_KEY,
+  ].filter(isStoreCorrupt)
   if (damaged.length > 0) {
     throw new BackupError(
       `Cannot make a backup right now: the saved ${damaged.map(corruptStoreLabel).join(', ')} ` +
@@ -967,6 +1094,8 @@ export async function collectBackup(
       recipeCount: recipes.length,
       recipeIndexChecksum: recipeIndexChecksum(recipes.map((r) => r.id)),
     },
+    hubs: { hubs: hubList, activeId: getActiveHub(kv).id },
+    appviewUrl: kv.getItem(APPVIEW_URL_KEY),
   }
 }
 
@@ -1011,6 +1140,12 @@ const RESTORE_KV_KEYS = [
   PENDING_REVOCATIONS_KEY,
   DEVICE_PINS_KEY,
   PROVENANCE_KEY,
+  // M9: restore replaces/clears these too, so the snapshot must
+  // cover them or rollback would leave the mixed state behind.
+  SESSION_KEY,
+  HUBS_KEY,
+  LOCAL_API_SETTINGS_KEY,
+  APPVIEW_URL_KEY,
 ] as const
 
 /** Pre-restore snapshot: everything the wipe/write phases can destroy. */
@@ -1164,6 +1299,17 @@ async function rollbackRestore(
       `the restored data could not be flushed to disk (${e instanceof Error ? e.message : String(e)})`,
     )
   }
+  // M9: the kv rewrites above go through the secret store's async
+  // Keystore queue — flush it before reporting, or a kill right
+  // after a "clean rollback" could leave the half-restored
+  // identity durable while the report said nothing was lost.
+  try {
+    await flushSecrets()
+  } catch (e) {
+    problems.push(
+      `the restored secrets could not be flushed to the keystore (${e instanceof Error ? e.message : String(e)})`,
+    )
+  }
   return problems
 }
 
@@ -1239,6 +1385,11 @@ export async function restoreBackup(
     clearCorruptStore(PENDING_REVOCATIONS_KEY)
     clearCorruptStore(PROVENANCE_KEY)
     clearCorruptStore(DEVICE_PINS_KEY)
+    // M9: the session / hub registry / local-API stores are also
+    // replaced or cleared below — same deliberate-replacement rule.
+    clearCorruptStore(SESSION_KEY)
+    clearCorruptStore(HUBS_KEY)
+    clearCorruptStore(LOCAL_API_SETTINGS_KEY)
     // The DID-mismatch check happens BEFORE the write: passing the
     // expected DID makes restoreIdentitySecret throw before storing
     // anything, so a mismatch can no longer strand a half-written
@@ -1311,6 +1462,35 @@ export async function restoreBackup(
       provenanceCount = Object.keys(loadProvenance(kv)).length
     }
 
+    // M9 full replace: the previous identity's publishing session
+    // and local-API token never survive a restore (neither is in
+    // the backup — see the module header), and the hub registry +
+    // AppView override are replaced from the backup, or cleared to
+    // defaults when an old backup carries neither. Clearing writes
+    // '' when the store has no removeItem: every loader here reads
+    // '' as absent.
+    const clearKey = (key: string) => {
+      const removable = kv as KeyValueStore & {
+        removeItem?: (k: string) => void
+      }
+      if (typeof removable.removeItem === 'function') removable.removeItem(key)
+      else kv.setItem(key, '')
+    }
+    clearSession(kv)
+    clearKey(LOCAL_API_SETTINGS_KEY)
+    let hubsCount = 0
+    if (plain.hubs !== undefined && plain.hubs.hubs.length > 0) {
+      kv.setItem(HUBS_KEY, JSON.stringify(plain.hubs))
+      hubsCount = plain.hubs.hubs.length
+    } else {
+      clearKey(HUBS_KEY)
+    }
+    if (plain.appviewUrl) {
+      kv.setItem(APPVIEW_URL_KEY, plain.appviewUrl)
+    } else {
+      clearKey(APPVIEW_URL_KEY)
+    }
+
     const freshIndex = await getOrCreateIndex(repo, kv)
     for (const r of plain.recipes) {
       await restoreRecipe(repo, freshIndex, r.id, r)
@@ -1320,6 +1500,9 @@ export async function restoreBackup(
       Y.applyUpdate(doc, base64ToU8(shelf.update))
     }
     await repo.flush()
+    // M9: drain the Keystore queue before reporting success — the
+    // identity/session/hub writes above are async-queued on native.
+    await flushSecrets()
 
     return {
       did: plain.identity.did,
@@ -1337,6 +1520,7 @@ export async function restoreBackup(
       droppedShares: plain.shares.length - keptShares.length,
       droppedReceived,
       droppedPublications,
+      hubs: hubsCount,
     }
   } catch (e) {
     // A wipe/write failure after the snapshot: put the pre-restore
