@@ -886,17 +886,34 @@ gh_repo_for() { # worktree -> owner/repo derived from origin URL
   case "$repo" in */*) echo "$repo" ;; *) echo "" ;; esac
 }
 
-# github_release_assets_match (Wave 1, H7): 0 when the existing
-# GitHub release for $1 carries assets byte-identical to this run's
-# published artifacts (sha256 of each downloaded asset against the
-# local published file and against both the downloaded and the local
-# .sha256 sidecars); 1 otherwise. A match means the release IS this
-# run's publish — e.g. a retry after post-publish-verify failed, or a
-# kill between publish and recording — so the stage can skip instead
-# of wedging every retry forever. Any mismatch fails closed: the
-# release belongs to a different run and must be handled by hand.
-github_release_assets_match() { # tag repo
+# github_release_asset_state (Wave 1 H7, completed L5 2026-12-31):
+# classify the existing GitHub release for $1 against this run's
+# published artifacts. Sets GH_ASSET_STATE to one of:
+#   identical  all four assets present and byte-identical to this
+#              run's published files + sidecars (sha256 of each
+#              downloaded asset against the local published file and
+#              against both the downloaded and the local .sha256
+#              sidecars) — the release IS this run's publish, e.g. a
+#              retry after post-publish-verify failed.
+#   partial    some assets missing, but every PRESENT asset verifies
+#              identical as above — a `gh release create` that
+#              uploaded some assets then failed. GH_MISSING_ASSETS
+#              lists the missing local files to upload. (Before L5
+#              this wedged every retry forever pending manual
+#              deletion.)
+#   different  a present asset mismatches (binary vs local file,
+#              binary vs its sidecar, or sidecar vs local sidecar),
+#              or the release cannot be downloaded for comparison.
+#              Fail closed: the release belongs to a different run
+#              and must be handled by hand; never overwrite it.
+# Extra assets on the release beyond the expected four are ignored,
+# as before (post-publish-verify checks the expected set).
+GH_ASSET_STATE=""
+GH_MISSING_ASSETS=""
+github_release_asset_state() { # tag repo
   local tag=$1 repo=$2 tmp asset sidecar local_file dl_sha side_sha local_sha dl_side local_side
+  GH_ASSET_STATE=different
+  GH_MISSING_ASSETS=""
   ci_mktemp_dir || { ci_say "github-release: mktemp failed; cannot compare existing release assets; refusing"; return 1; }
   tmp="$CI_MKTEMP_DIR"
   if ! gh release download "$tag" --repo "$repo" --dir "$tmp" >"$tmp/download.log" 2>&1; then
@@ -905,34 +922,36 @@ github_release_assets_match() { # tag repo
   fi
   for asset in longtable-release.aab longtable-release.apk; do
     sidecar="$asset.sha256"
-    [ -f "$tmp/$asset" ] || { ci_say "github-release: existing release $tag is missing asset $asset; refusing"; rm -rf "$tmp"; return 1; }
-    [ -f "$tmp/$sidecar" ] || { ci_say "github-release: existing release $tag is missing sidecar $sidecar; refusing"; rm -rf "$tmp"; return 1; }
-    dl_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
-    side_sha=$(awk '{print $1}' "$tmp/$sidecar")
-    if [ "$dl_sha" != "$side_sha" ]; then
-      ci_say "github-release: existing release $tag asset $asset does not match its downloaded sidecar; refusing"
-      rm -rf "$tmp"; return 1
-    fi
     case "$asset" in
       longtable-release.aab) local_file="$PUBLISH_AAB" ;;
       longtable-release.apk) local_file="$PUBLISH_RELEASE_APK" ;;
     esac
     local_sha=$(sha256sum "$local_file" | cut -d' ' -f1)
-    if [ "$dl_sha" != "$local_sha" ]; then
-      ci_say "github-release: existing release $tag asset $asset differs from this run's published file; refusing"
-      rm -rf "$tmp"; return 1
-    fi
-    # The downloaded sidecar must also agree with this run's sidecar:
-    # a matching binary with a stale sidecar is still a different
-    # publish.
-    dl_side=$(awk '{print $1}' "$tmp/$sidecar")
     local_side=$(awk '{print $1}' "$local_file.sha256")
-    if [ "$dl_side" != "$local_side" ]; then
-      ci_say "github-release: existing release $tag sidecar $sidecar differs from this run's sidecar; refusing"
-      rm -rf "$tmp"; return 1
+    if [ -f "$tmp/$asset" ]; then
+      dl_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
+      if [ "$dl_sha" != "$local_sha" ]; then
+        ci_say "github-release: existing release $tag asset $asset differs from this run's published file; refusing"
+        rm -rf "$tmp"; return 1
+      fi
+    else
+      GH_MISSING_ASSETS="$GH_MISSING_ASSETS $local_file"
+    fi
+    if [ -f "$tmp/$sidecar" ]; then
+      dl_side=$(awk '{print $1}' "$tmp/$sidecar")
+      # The downloaded sidecar must agree with this run's sidecar
+      # AND with the binary it describes: a matching binary with a
+      # stale sidecar is still a different publish.
+      if [ "$dl_side" != "$local_side" ] || [ "$dl_side" != "$local_sha" ]; then
+        ci_say "github-release: existing release $tag sidecar $sidecar does not match this run's sidecar/asset; refusing"
+        rm -rf "$tmp"; return 1
+      fi
+    else
+      GH_MISSING_ASSETS="$GH_MISSING_ASSETS $local_file.sha256"
     fi
   done
   rm -rf "$tmp"
+  if [ -n "$GH_MISSING_ASSETS" ]; then GH_ASSET_STATE=partial; else GH_ASSET_STATE=identical; fi
   return 0
 }
 
@@ -948,9 +967,12 @@ github_release_assets_match() { # tag repo
 # artifacts, the stage SKIPS with GITHUB_RELEASE=published (so
 # post-publish-verify still re-proves the download) instead of failing
 # — that is the retry path after a post-publish-verify failure or a
-# kill between publish and recording. If the existing release's assets
-# DIFFER, the stage FAILS — never force-delete or overwrite an existing
-# release; re-publishing a tag is a human call.
+# kill between publish and recording. A PARTIAL asset set (create
+# uploaded some assets then failed; L5) is completed by uploading
+# only the missing assets after verifying the present ones, then
+# re-verifying the full set. If any present asset DIFFERS, the stage
+# FAILS — never force-delete or overwrite an existing release;
+# re-publishing a tag is a human call.
 do_github_release() {
   local tag repo notes prev
   if [ "$SIGNED_RELEASE" != published ]; then
@@ -969,8 +991,30 @@ do_github_release() {
   repo=$(gh_repo_for "$WT")
   [ -n "$repo" ] || { ci_say "github-release: could not derive owner/repo from origin"; return 1; }
   if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-    if github_release_assets_match "$tag" "$repo"; then
+    github_release_asset_state "$tag" "$repo" || true
+    if [ "$GH_ASSET_STATE" = identical ]; then
       ci_say "github-release: release $tag already exists on $repo with assets identical to this run's published artifacts; skipping (idempotent — this run's publish already landed)"
+      GITHUB_RELEASE=published
+      return 0
+    fi
+    if [ "$GH_ASSET_STATE" = partial ]; then
+      # L5: complete a partial asset set (a create that uploaded
+      # some assets then failed). Present assets verified identical
+      # above; upload ONLY the missing ones (no --clobber, so a
+      # present asset can never be overwritten), then re-verify the
+      # completed set is identical before claiming published.
+      ci_say "github-release: release $tag already exists on $repo with a partial asset set; present assets verified identical, uploading missing:$GH_MISSING_ASSETS"
+      # shellcheck disable=SC2086
+      if ! gh release upload "$tag" --repo "$repo" $GH_MISSING_ASSETS; then
+        ci_say "github-release: uploading missing assets to partial release $tag failed; refusing"
+        return 1
+      fi
+      github_release_asset_state "$tag" "$repo" || true
+      if [ "$GH_ASSET_STATE" != identical ]; then
+        ci_say "github-release: partial release $tag still not identical after uploading missing assets (state=$GH_ASSET_STATE); refusing"
+        return 1
+      fi
+      ci_say "github-release: completed partial release $tag on $repo; assets now identical to this run's published artifacts"
       GITHUB_RELEASE=published
       return 0
     fi

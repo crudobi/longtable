@@ -202,12 +202,13 @@ git -C "$REPO" tag -d w6c-mktemp >/dev/null
 # (after the lt_main_loop tests) so the earlier fetch-failure fallback
 # tests are unaffected.
 GH_REMOTE=$T/gh-remote
+GH_UPLOAD_FAIL=0
 mkdir -p "$GH_REMOTE"
 gh() {
   if [ "$1" = release ] && [ "$2" = view ]; then
     [ -d "$GH_REMOTE/$3" ]
   elif [ "$1" = release ] && [ "$2" = download ]; then
-    local tag=$3 dir=""
+    local tag=$3 dir="" f
     shift 3
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -217,7 +218,24 @@ gh() {
       esac
     done
     [ -d "$GH_REMOTE/$tag" ] || return 1
-    cp "$GH_REMOTE/$tag/"* "$dir/" 2>/dev/null
+    mkdir -p "$dir"
+    # An empty (zero-asset partial) release downloads nothing, rc 0.
+    for f in "$GH_REMOTE/$tag/"*; do
+      [ -e "$f" ] && cp "$f" "$dir/"
+    done
+    return 0
+  elif [ "$1" = release ] && [ "$2" = upload ]; then
+    local tag=$3
+    shift 3
+    [ "$GH_UPLOAD_FAIL" = 1 ] && return 1
+    [ -d "$GH_REMOTE/$tag" ] || return 1
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --repo) shift 2 ;;
+        *) cp "$1" "$GH_REMOTE/$tag/$(basename "$1")" || return 1; shift ;;
+      esac
+    done
+    return 0
   else
     return 1
   fi
@@ -268,6 +286,45 @@ rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
 out=$(cat "$T/gh-out.txt")
 (cd "$(dirname "$PUBLISH_RELEASE_APK")" && sha256sum "$(basename "$PUBLISH_RELEASE_APK")" > "$PUBLISH_RELEASE_APK.sha256")
 if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "DIFFERENT assets"; then pass "T15c stale local sidecar fails closed even when the release assets match"; else fail "T15c expected failure on stale local sidecar, got rc=$rc out: $out"; fi
+
+# --- Wave 5: partial release completion (L5) -------------------------------
+# T17: partial asset set (APK + its sidecar missing, present AAB +
+# sidecar verified identical) -> missing assets uploaded, release
+# completed, exit 0, GITHUB_RELEASE=published.
+cp "$PUBLISH_AAB" "$PUBLISH_AAB.sha256" "$GH_REMOTE/w6c-rel/"
+rm -f "$GH_REMOTE/w6c-rel/longtable-release.apk" "$GH_REMOTE/w6c-rel/longtable-release.apk.sha256"
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" = 0 ] && [ "$GITHUB_RELEASE" = published ] && printf '%s\n' "$out" | grep -q "completed partial release" && cmp -s "$PUBLISH_RELEASE_APK" "$GH_REMOTE/w6c-rel/longtable-release.apk" && cmp -s "$PUBLISH_RELEASE_APK.sha256" "$GH_REMOTE/w6c-rel/longtable-release.apk.sha256"; then pass "T17 partial release with verified present assets is completed by uploading only the missing assets"; else fail "T17 expected partial completion, got rc=$rc github_release=$GITHUB_RELEASE out: $out"; fi
+
+# T18: partial set whose PRESENT asset mismatches -> fail closed,
+# nothing uploaded (the missing APK stays missing).
+printf 'tampered-aab-bytes\n' > "$GH_REMOTE/w6c-rel/longtable-release.aab"
+rm -f "$GH_REMOTE/w6c-rel/longtable-release.apk" "$GH_REMOTE/w6c-rel/longtable-release.apk.sha256"
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q "DIFFERENT assets" && [ ! -e "$GH_REMOTE/w6c-rel/longtable-release.apk" ]; then pass "T18 partial release with a mismatched present asset fails closed and uploads nothing"; else fail "T18 expected failure on mismatched present asset, got rc=$rc out: $out"; fi
+cp "$PUBLISH_AAB" "$GH_REMOTE/w6c-rel/longtable-release.aab"
+
+# T19: zero-asset release (create failed before any upload) -> all
+# four assets uploaded, completed.
+rm -f "$GH_REMOTE/w6c-rel/"*
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+if [ "$rc" = 0 ] && [ "$GITHUB_RELEASE" = published ] && printf '%s\n' "$out" | grep -q "completed partial release" && cmp -s "$PUBLISH_AAB" "$GH_REMOTE/w6c-rel/longtable-release.aab" && cmp -s "$PUBLISH_RELEASE_APK" "$GH_REMOTE/w6c-rel/longtable-release.apk"; then pass "T19 zero-asset release is completed by uploading the full asset set"; else fail "T19 expected zero-asset completion, got rc=$rc github_release=$GITHUB_RELEASE out: $out"; fi
+
+# T20: partial set but the upload itself fails -> fail closed, not
+# claimed published.
+rm -f "$GH_REMOTE/w6c-rel/longtable-release.apk"
+GH_UPLOAD_FAIL=1
+SIGNED_RELEASE=published; GITHUB_RELEASE=none
+rc=0; do_github_release > "$T/gh-out.txt" 2>&1 || rc=$?
+out=$(cat "$T/gh-out.txt")
+GH_UPLOAD_FAIL=0
+if [ "$rc" != 0 ] && [ "$GITHUB_RELEASE" != published ] && printf '%s\n' "$out" | grep -q "uploading missing assets"; then pass "T20 failed upload to a partial release fails closed"; else fail "T20 expected failure on upload error, got rc=$rc github_release=$GITHUB_RELEASE out: $out"; fi
 git -C "$REPO" tag -d w6c-rel >/dev/null
 
 # --- Wave 1: signing-subkey fingerprint (L12) ------------------------------
