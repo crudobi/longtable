@@ -59,15 +59,19 @@
 # the debug bundle inlines the dev TURN credential at build time, so
 # a kept-after-red worktree would re-dirty the pass on every run.
 # The release gates remain the boundary for shipped artifacts.)
-# EXCLUDED from the ops pass (2026-12-02, user decision): binary disk
-# images (*.img*), database files (*.db, *.sqlite*), and compressed
-# archives (*.xz, *.gz). grep -a treats a newline-less binary as one
-# giant line, so the 39G sda2.img drove the scan to ~37-39G RSS and
-# past the 60-min timeout on 2026-12-02. A credential literal inside
-# such a file is not detectable by grep in any case (compressed bytes
-# / binary blob); text logs remain scanned.
-# Reproduce: the ops invocation below carries the --exclude globs;
-# the standalone ops scan uses the same three globs (see ci/README.md).
+# Binary-class files in the ops pass (2026-12-02 user decision,
+# tightened L2 2026-12-31): grep -a treats a newline-less binary as
+# one giant line, so the 39G sda2.img drove the scan to ~37-39G RSS
+# and past the 60-min timeout on 2026-12-02. The old --exclude globs
+# (*.img*, *.db, *.sqlite*, *.xz, *.gz) over- and under-shot: *.img*
+# also excluded notes.img.txt and *.img/ directories, *.gz hid
+# credentials in rotated text logs, and *.zip/*.tar/*.apk/*.aab still
+# went through grep -a. The scanner now classifies by exact suffix
+# itself (see ci/privacy-scan.sh): disk images are skipped (the
+# Dec 2 fix, kept), gzipped text logs are decompress-streamed and
+# scanned, archives/databases get a bounded-memory chunked secrets
+# search, and symlinked files are followed with each target scanned
+# once. No binary --exclude globs are passed any more.
 # A missing baseline is NEVER silently re-established: deleting the
 # baseline plus introducing a leak would otherwise make the leak
 # "known" on the next run (S14).
@@ -278,8 +282,6 @@ ops_rc=0
   --exclude '*longtable-history-backup-20261015.bundle' \
   --exclude '*history-scan-mirror/*' \
   --exclude '*longtable-ci/work/wt/*' \
-  --exclude '*.img*' --exclude '*.db' --exclude '*.sqlite*' \
-  --exclude '*.xz' --exclude '*.gz' \
   "$OPS_DIR" > "$OPS_SCAN_OUT" 2>&1 || ops_rc=$?
 [ "$ops_rc" = 2 ] && { echo "history-scan: ops scan config error; aborting" >&2; exit 2; }
 grep -E ':(secret|secret-binary)$' "$OPS_SCAN_OUT" | sort -u > "$TMP/ops_hitlines" || true
