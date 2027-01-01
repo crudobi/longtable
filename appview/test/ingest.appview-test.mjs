@@ -787,7 +787,12 @@ describe('binding-failure sweep rule (N1 / M-N5)', () => {
     expect(ingestor.stats.sweepSkipped).toBe(1)
   })
 
-  it('invalid binding signature still sweeps previously-indexed rows', async () => {
+  it('M4: invalid binding signature freezes previously-indexed rows (sweep skipped)', async () => {
+    // M4 (2026-12-31 review): this test used to pin the opposite —
+    // a present-but-invalid binding swept every previously indexed
+    // row (and purged media). A corrupt/rotated binding is ambiguous
+    // evidence exactly like a missing one, so the sweep now skips
+    // whenever no binding verifies and recipes are present.
     await indexVerified()
     const bad = bindingRecord(device, DID)
     const attacker = makeDevice()
@@ -797,9 +802,10 @@ describe('binding-failure sweep rule (N1 / M-N5)', () => {
       { collection: 'kitchen.longtable.pubkey', rkey: 'self', cid: 'cid-pk', record: bad },
     ]
     const res = await ingestor.reconcileRepo(DID)
-    expect(res.sweepSkipped).toBe(false)
+    expect(res.sweepSkipped).toBe(true)
     expect(res.bindingReason).toBe('binding-signature-invalid')
-    expect(index.count()).toBe(0)
+    expect(res.deleted).toBe(0)
+    expect(index.count()).toBe(1)
   })
 
   it('verified-empty repo still sweeps even with no binding (author deletion)', async () => {

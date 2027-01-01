@@ -36,6 +36,43 @@ export const WANTED_COLLECTIONS = [RECIPE_COLLECTION, PUBKEY_COLLECTION]
  * the ws default is unlimited, so one oversized frame could OOM us. */
 export const MAX_FIREHOSE_FRAME_BYTES = 16 * 1024 * 1024
 
+/** L9 cap on the classifyFutureCursor listRepos probe body (4 MiB —
+ * 1000 repo entries are a few hundred KiB; anything larger is a
+ * broken/hostile PDS and the verdict is inconclusive, never a parse). */
+export const MAX_LIST_REPOS_BYTES = 4 * 1024 * 1024
+
+/** Read a JSON response body with a hard byte cap. Streams when the
+ * body supports it (aborting past the cap instead of buffering the
+ * whole flood); falls back to text()/json() with a length check for
+ * stubbed responses in tests. Throws on over-cap or bad JSON. */
+export async function readJsonCapped(res, maxBytes) {
+  const reader = res?.body?.getReader?.()
+  if (reader) {
+    const chunks = []
+    let total = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        try { await reader.cancel() } catch { /* already gone */ }
+        throw new Error(`response body exceeds ${maxBytes} bytes`)
+      }
+      chunks.push(value)
+    }
+    const buf = new Uint8Array(total)
+    let off = 0
+    for (const c of chunks) { buf.set(c, off); off += c.byteLength }
+    return JSON.parse(new TextDecoder().decode(buf))
+  }
+  if (typeof res?.text === 'function') {
+    const text = await res.text()
+    if (text.length > maxBytes) throw new Error(`response body exceeds ${maxBytes} bytes`)
+    return JSON.parse(text)
+  }
+  return res.json()
+}
+
 /**
  * H3 — persisted firehose cursor. subscribeRepos accepts a `cursor`
  * (a commit sequence number) and replays from there, so a restarted
@@ -369,6 +406,28 @@ export function createIngestor(
   // of duplicating it. A DID leaves the set when its reconcile
   // finishes, so the next frame for it enqueues fresh.
   const pendingReconciles = new Set()
+  // F4 follow-through (2026-12-31 review): DIDs that committed AGAIN
+  // while a reconcile was queued/running. The old coalescing claim —
+  // "the in-flight reconcile reads current state, so it covers newer
+  // commits" — is only true until the reconcile lists the repo; a
+  // commit landing after the list (binding commit starts the
+  // reconcile, recipe commit follows a beat later) was coalesced
+  // away and the record stayed unindexed until the next commit or
+  // the hourly sweep. That is exactly how the revived AppView e2e
+  // timed out on the attacker recipe. A dirty DID gets ONE follow-up
+  // reconcile when the current one finishes.
+  const dirtyReconciles = new Set()
+  function finishReconcile(did) {
+    pendingReconciles.delete(did)
+    if (dirtyReconciles.delete(did)) enqueueReconcile(did)
+  }
+  function enqueueReconcile(did) {
+    pendingReconciles.add(did)
+    queue = queue
+      .then(() => reconcileRepo(did))
+      .catch(() => {})
+      .finally(() => finishReconcile(did))
+  }
   // NEW-M13 — queue-depth backpressure: at most this many distinct
   // DIDs may have a reconcile queued/running. Past the cap a frame is
   // dropped (counted in stats.dropped, logged with the depth) — the
@@ -382,6 +441,24 @@ export function createIngestor(
   let lastSeq = loadFirehoseCursor(firehoseCursorPath)
   let lastCursorSaveAt = 0
   let cursorDropped = false
+  // M2 (2026-12-31 review): the endpoint the loaded cursor was saved
+  // against, when it differs from the current pdsUrl. While set,
+  // maybeSaveCursor preserves THAT endpoint in the file instead of
+  // re-recording the current one: the old force-save on close rewrote
+  // the file claiming the old seq belonged to the new PDS, so the H3
+  // endpoint-change protection erased itself on first close and a
+  // later restart classified by the repo-presence probe alone (which
+  // can call a wrong PDS a reseed and drop the cursor). The flag
+  // clears when a commit frame actually arrives on the current
+  // connection (the new PDS accepted the stream — the seq is now
+  // genuinely the current endpoint's) or when the cursor is dropped.
+  let cursorEndpointMismatch = null
+  {
+    const meta = loadFirehoseCursorMeta(firehoseCursorPath)
+    if (meta?.endpoint && normalizeEndpoint(meta.endpoint) !== normalizeEndpoint(pdsUrl)) {
+      cursorEndpointMismatch = meta.endpoint
+    }
+  }
   // H3 (future-cursor): whether the current connection received a
   // FutureCursor #error frame, and the cached classification verdict
   // for a cursor seq (so the probe runs at most once per episode /
@@ -397,7 +474,11 @@ export function createIngestor(
     const now = Date.now()
     if (!force && now - lastCursorSaveAt < firehoseCursorSaveIntervalMs) return
     try {
-      saveFirehoseCursor(firehoseCursorPath, lastSeq, pdsUrl)
+      // M2: while the stored endpoint differs and no frame has proven
+      // the current endpoint accepted this cursor, preserve the stored
+      // endpoint — never rewrite history to claim the seq is the
+      // current PDS's.
+      saveFirehoseCursor(firehoseCursorPath, lastSeq, cursorEndpointMismatch ?? pdsUrl)
       lastCursorSaveAt = now
     } catch (err) {
       log.warn?.(`[appview] firehose cursor save failed: ${err?.message ?? err}`)
@@ -414,17 +495,17 @@ export function createIngestor(
    * upsert new/changed recipes, delete recipes that vanished from the repo.
    * On any verification failure: index nothing, stats.rejected++, {ok:false}.
    *
-   * Binding-failure sweep rule (N1 / M-N5): NO binding at all is
-   * ambiguous — a binding commit may simply not have arrived yet — so
+   * Binding-failure sweep rule (N1 / M-N5, widened by M4 2026-12-31):
+   * NO verified binding at all — none present, OR every binding
+   * record present-but-invalid (corrupt/rotated) — is ambiguous, so
    * new records are rejected but the sweep is skipped and
    * previously-verified rows stay until re-verified. A recipe whose
    * device has no binding while OTHER devices are bound is positive
    * evidence that device is unbound (its binding was deleted or never
-   * existed), so it is rejected and its old row IS swept. Any other
-   * binding failure is positive evidence the binding is wrong, so the
-   * sweep runs. The one exception is a verified-EMPTY repo state: with
-   * no recipe records at all there is nothing ambiguous left, so the
-   * sweep runs as the author's deletion.
+   * existed), so it is rejected and its old row IS swept. The one
+   * exception is a verified-EMPTY repo state: with no recipe records
+   * at all there is nothing ambiguous left, so the sweep runs as the
+   * author's deletion.
    */
   async function reconcileRepo(did) {
     let state
@@ -499,19 +580,25 @@ export function createIngestor(
         reject(entry, bindingReason)
       }
     }
-    // N1 sweep-skip: no binding at all + recipe records present in the
-    // verified state means the evidence is ambiguous (transient gap),
-    // so keep previously-verified rows. No binding with zero recipe
-    // records is a verified-empty repo — the sweep is the author's
-    // deletion, so it runs. Any other binding failure (invalid key /
-    // bad binding signature / key mismatch) is positive evidence the
-    // binding is wrong — so the sweep runs as before and rows for the
-    // unbound device leave. A recipe whose device has no binding while
-    // OTHER devices are bound is the same positive evidence (its binding
-    // was deleted or never existed) — it is dropped below and its old row
-    // is swept, while the bound devices' rows stay.
+    // N1/M4 sweep-skip: no VERIFIED binding + recipe records present
+    // in the verified state means the evidence is ambiguous, so keep
+    // previously-verified rows. M4 (2026-12-31 review): this used to
+    // require candidates === 0, so a present-but-invalid binding
+    // (corrupt/rotated pubkey record) rejected every recipe AND swept
+    // all previously indexed rows + purged their media — a transient
+    // bad binding destroyed the author's indexed presence instead of
+    // freezing it. Invalid-binding evidence is no less ambiguous than
+    // missing-binding evidence (a rotation in flight looks exactly
+    // like this), so the skip now applies whenever bindings.size===0
+    // and recipes are present, regardless of candidates. No binding
+    // with zero recipe records is still a verified-empty repo — the
+    // sweep is the author's deletion, so it runs. A recipe whose
+    // device has no binding while OTHER devices are bound remains
+    // positive evidence (its binding was deleted or never existed) —
+    // it is dropped below and its old row is swept, while the bound
+    // devices' rows stay.
     const recipeCount = records.filter((r) => r.collection === RECIPE_COLLECTION).length
-    let skipSweep = bindings.size === 0 && candidates === 0 && recipeCount > 0
+    let skipSweep = bindings.size === 0 && recipeCount > 0
     const seen = new Set()
     let changed = 0
     // L15: resume after the last handled rkey instead of re-scanning
@@ -572,6 +659,22 @@ export function createIngestor(
         if (bindings.size > 0) reject(entry, 'missing-binding')
         continue
       }
+      // L9: re-check the budget immediately before the (only) awaited
+      // per-record work. The loop-top check runs before validation;
+      // this one bounds the overshoot to a single record's verify.
+      // Caveat, recorded: one slow verify can still overshoot
+      // maxReconcileMs by its own duration — the budget is checked
+      // between records, never inside a verify (device-signature
+      // verification is sub-millisecond per record in practice; the
+      // bound exists for record-count floods, not crypto stalls).
+      if (Date.now() - reconcileStartedAt >= maxReconcileMs) {
+        budgetExceeded = true
+        stats.budgetExceeded++
+        log.warn?.(
+          `[appview] reconcile ${did}: budget exceeded after ${processed - 1} records (${maxReconcileRecords} records / ${maxReconcileMs} ms) — stopping early, sweep limited to the verified interval`,
+        )
+        break
+      }
       const check = await verifyRecipeDeviceSignature(did, entry.record, binding)
       if (!check.ok) {
         reject(entry, check.reason)
@@ -621,9 +724,9 @@ export function createIngestor(
     // When the budget trips before any record is handled
     // (lastHandledRkey === null) the verified range is EMPTY — the
     // unbounded case — and the sweep skips entirely, exactly as the
-    // old rule did. The skipSweep guard (no binding at all + recipes
-    // present = ambiguous evidence) still forces a full skip: with no
-    // bindings the interval's records were examined but not verified.
+    // old rule did. The skipSweep guard (no verified binding + recipes
+    // present = ambiguous evidence, M4) still forces a full skip: with
+    // no bindings the interval's records were examined but not verified.
     // (A stale cursor needs no special case: a completing pass clears
     // it, so the next pass is fresh with a full sweep and stale rows
     // self-heal one pass later.)
@@ -720,7 +823,7 @@ export function createIngestor(
     const run = queue.then(() => reconcileRepo(did))
     queue = run.catch(() => {})
     const reconciled = await run.finally(() => {
-      pendingReconciles.delete(did)
+      finishReconcile(did)
     })
     const uri = `at://${did}/${collection}/${rkey}`
     const indexed = collection === RECIPE_COLLECTION && index.hasUri(uri)
@@ -754,9 +857,32 @@ export function createIngestor(
     // persisted cursor (throttled flush; the close path forces one).
     if (Number.isFinite(body.seq)) {
       const seq = Math.trunc(body.seq)
-      if (lastSeq == null || seq > lastSeq) {
-        lastSeq = seq
-        maybeSaveCursor()
+      // L9: a negative seq is never a real sequencer position. The old
+      // code accepted it when lastSeq was null, persisting a cursor
+      // the PDS would then reject (or replay from) unpredictably.
+      if (seq >= 0) {
+        // M2: a commit frame on the current connection proves the
+        // current endpoint accepted the stream — saves may now record
+        // the current endpoint.
+        cursorEndpointMismatch = null
+        if (lastSeq == null || seq > lastSeq) {
+          const establishing = lastSeq == null
+          lastSeq = seq
+          // M3 (2026-12-31 review): cursorDropped was process-lifetime,
+          // so after one successful auto-reset a SECOND reseed in the
+          // same process wedged forever (both drop paths gated off by
+          // !cursorDropped). Establishing a fresh cursor re-arms the
+          // drop logic for the next episode. The cached FutureCursor
+          // verdict is expired (timestamp zeroed) so the next episode
+          // re-probes even if its cursor seq coincides with the old
+          // one; seq/verdict themselves stay readable as the record of
+          // the last episode (futureCursorState).
+          if (establishing && cursorDropped) {
+            cursorDropped = false
+            futureCursorVerdictAt = 0
+          }
+          maybeSaveCursor()
+        }
       }
     }
     const ops = Array.isArray(body.ops) ? body.ops : []
@@ -766,11 +892,14 @@ export function createIngestor(
     // NEW-M13 — coalesce per DID: a burst of commits for one DID (bulk
     // publish, or firehose replay after a cursor drop) used to enqueue
     // one full-repo reconcile per frame, and each reconcile re-verifies
-    // all records. A DID with a reconcile already queued or running is
-    // skipped — the in-flight reconcile reads the CURRENT repo state,
-    // so it already covers the newer commits.
+    // all records. A DID with a reconcile already queued or running
+    // does not enqueue a duplicate — but it is marked dirty, because
+    // the in-flight reconcile may already have listed the repo before
+    // this commit landed (see dirtyReconciles). One follow-up
+    // reconcile runs when the current one finishes.
     if (pendingReconciles.has(did)) {
       stats.coalesced++
+      dirtyReconciles.add(did)
       return true
     }
     // NEW-M13 — queue-depth backpressure: past the cap the frame is
@@ -782,10 +911,7 @@ export function createIngestor(
       return true
     }
     // Serialize reconciles so overlapping commits for many repos stay ordered.
-    pendingReconciles.add(did)
-    queue = queue.then(() => reconcileRepo(did)).catch(() => {}).finally(() => {
-      pendingReconciles.delete(did)
-    })
+    enqueueReconcile(did)
     return true
   }
 
@@ -883,7 +1009,12 @@ async function classifyFutureCursor(storedMeta = null) {
     if (!res.ok) {
       return { verdict: 'inconclusive', reason: `listRepos HTTP ${res.status}` }
     }
-    data = await res.json()
+    // L9: cap the probe body before parsing. limit=1000 repos is a
+    // few hundred KiB at most; an unbounded res.json() let a hostile
+    // or broken PDS stream arbitrary bytes into memory on a path that
+    // runs precisely when the PDS is already misbehaving. Streamed
+    // when the response supports it, length-checked otherwise.
+    data = await readJsonCapped(res, MAX_LIST_REPOS_BYTES)
   } catch (err) {
     return { verdict: 'inconclusive', reason: `listRepos probe failed: ${err?.message ?? err}` }
   }
@@ -938,10 +1069,11 @@ async function classifyFutureCursor(storedMeta = null) {
     })
     ws.on('close', async () => {
       ws = null
-      // H3 (future-cursor): capture the stored endpoint BEFORE the forced
-      // save below re-records the CURRENT endpoint — the classification
-      // must see the endpoint the cursor was saved against, or an endpoint
-      // change would be erased and the probe would run on a non-reseed.
+      // H3 (future-cursor): capture the stored endpoint for the
+      // classification. M2: the forced save below no longer erases an
+      // endpoint change (maybeSaveCursor preserves a mismatched stored
+      // endpoint until a frame proves the current one), but the
+      // classification still reads the meta as it stood at close.
       const storedCursorMeta = firehoseCursorPath ? loadFirehoseCursorMeta(firehoseCursorPath) : null
       maybeSaveCursor(true)
       if (!closed) {
@@ -957,6 +1089,7 @@ async function classifyFutureCursor(storedMeta = null) {
           Date.now() - openAt < firehoseCursorStaleCloseMs
         ) {
           cursorDropped = true
+          cursorEndpointMismatch = null
           lastSeq = null
           // A dropped cursor means the next save is the first save: clear
           // the throttle timestamp so the fresh stream's first commit is
@@ -992,6 +1125,7 @@ async function classifyFutureCursor(storedMeta = null) {
                 try {
                   fs.unlinkSync(firehoseCursorPath)
                   cursorDropped = true
+                  cursorEndpointMismatch = null
                   const oldSeq = lastSeq
                   lastSeq = null
                   // Same as the stale drop above: the next save is the
@@ -1067,7 +1201,7 @@ async function classifyFutureCursor(storedMeta = null) {
           log.warn?.(`[appview] reconcile-all ${did} failed: ${err?.message ?? err}`)
           return { ok: false, did, error: String(err?.message ?? err) }
         } finally {
-          pendingReconciles.delete(did)
+          finishReconcile(did)
         }
       })
       queue = run.catch(() => {})
