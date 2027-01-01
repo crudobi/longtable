@@ -150,3 +150,35 @@ describe('M7: URL import bounds', () => {
     expect(sawSignal).toBe(true)
   })
 })
+
+import { CSP } from '../csp'
+import {
+  isSafeEndpointUrl,
+  LOOPBACK_PLAINTEXT_HOSTS,
+} from '../hubs/endpointUrls'
+
+describe('F2: endpoint validation and CSP agree on loopback forms', () => {
+  it('every plaintext loopback form validation accepts is in connect-src', () => {
+    const connectSrc = CSP.split('; ').find((d) => d.startsWith('connect-src '))
+    expect(connectSrc).toBeTruthy()
+    for (const host of LOOPBACK_PLAINTEXT_HOSTS) {
+      const authority = host.includes(':') ? `[${host}]` : host
+      for (const scheme of ['http', 'ws'] as const) {
+        // Validation accepts it (signaling ws, appview/PDS/PLC http)…
+        expect(isSafeEndpointUrl(`${scheme}://${authority}:4444`, scheme)).toBe(true)
+        // …and the CSP lets the WebView actually connect to it.
+        expect(connectSrc).toContain(`${scheme}://${authority}:*`)
+      }
+    }
+  })
+
+  it('plaintext to non-loopback hosts is still refused and not in the CSP', () => {
+    expect(isSafeEndpointUrl('http://example.com:3210', 'http')).toBe(false)
+    expect(isSafeEndpointUrl('ws://example.com:4444', 'ws')).toBe(false)
+    expect(CSP).not.toContain('http://*:')
+    expect(CSP).not.toContain('ws://*:')
+    // TLS stays open for user-configured hubs/PDS/AppView/PLC.
+    expect(CSP).toContain('https:')
+    expect(CSP).toContain('wss:')
+  })
+})

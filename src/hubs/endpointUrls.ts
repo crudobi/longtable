@@ -29,7 +29,25 @@
  * signaling URLs are peer-supplied, not user-configured, and are
  * covered by the pairing trust model instead.
  */
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '10.0.2.2'])
+/**
+ * The loopback hosts plaintext is allowed for. F2 (2026-12-31
+ * review): this list and the CSP connect-src (src/csp.ts) must name
+ * exactly the same forms — validation once accepted 127.0.0.1/::1/
+ * 10.0.2.2 while the CSP allowed only localhost, so those hubs
+ * saved and then silently never connected. A unit test pins the
+ * two together. 10.0.2.2 caveat: it is the Android emulator's
+ * host-loopback alias; on a physical LAN it could name a real host,
+ * so plaintext to it is only as safe as the user's choice to
+ * configure that endpoint (the dev rig is the intended use).
+ */
+export const LOOPBACK_PLAINTEXT_HOSTS = [
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '10.0.2.2',
+] as const
+
+const LOOPBACK_HOSTS = new Set<string>(LOOPBACK_PLAINTEXT_HOSTS)
 
 /** Hosts whose plaintext http/ws endpoints are loopback-only. */
 export function isLoopbackHost(hostname: string): boolean {

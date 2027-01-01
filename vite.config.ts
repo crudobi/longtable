@@ -3,45 +3,18 @@ import { configDefaults } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import wasm from 'vite-plugin-wasm'
 import { VitePWA } from 'vite-plugin-pwa'
+import { CSP } from './src/csp'
 
 /**
  * Content-Security-Policy (M-D), injected into the built index.html.
+ * The policy itself lives in src/csp.ts (with its rationale) so unit
+ * tests can pin it against endpoint validation (F2).
  *
  * Why build-only: the Vite dev server injects an inline HMR preamble
  * that script-src 'self' would block, breaking the dev loop outright.
  * The shipped artifact — what WebViews and browsers actually run — is
- * the build, so the policy lives there. Directive rationale:
- *  - script-src 'self' + 'wasm-unsafe-eval': no inline or third-party
- *    script execution, and no JS eval — but WebAssembly compilation
- *    is allowed, because libsodium (identity/friends crypto) and the
- *    Automerge migration chunk are WASM. Without the wasm allowance
- *    identity creation fails and half the app silently never starts
- *    (caught by the e2e gate on the first CSP run — exactly what the
- *    gate is for). With the (currently sink-free) escaping rendering
- *    this is the defense-in-depth layer: a future stored-XSS bug
- *    still can't run script.
- *  - connect-src: hubs, PDS and AppView endpoints are user-configured
- *    arbitrary origins, so TLS schemes are open (https:/wss:); plain
- *    http/ws is allowed ONLY for loopback, which is where the dev
- *    rig's endpoints live (http://localhost:3210 etc.).
- *  - img-src: recipe photos are data URLs, blob URLs, or remote https.
- *  - style-src 'unsafe-inline': React style props emit style
- *    ATTRIBUTES (e.g. DiscoverPanel), which CSP governs; stylesheets
- *    themselves are same-origin files.
- *  - object-src 'none', base-uri/form-action 'self': no plugins, no
- *    base hijack, no form exfiltration.
+ * the build, so the policy lives there.
  */
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "connect-src 'self' https: wss: http://localhost:* ws://localhost:*",
-  "img-src 'self' data: blob: https:",
-  "style-src 'self' 'unsafe-inline'",
-  "font-src 'self' data:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-].join('; ')
 
 function cspMeta(): Plugin {
   return {
