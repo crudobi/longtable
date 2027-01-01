@@ -17,6 +17,15 @@
 // within a single testnet lifetime: re-running it logs in instead of
 // failing on "handle already taken" and refreshes the DIDs in the file.
 //
+// Seed/PLC divergence (Wave 1 CI incident, 2026-12-31): if the PDS
+// data directory persisted across a restart but the in-memory PLC did
+// not, login still succeeds while the PLC knows none of the DIDs —
+// seeding used to report success and the AppView then indexed
+// nothing. Seed now verifies the PLC knows each seeded DID (PLC_URL,
+// or derived as the loopback port below PDS_URL) BEFORE writing the
+// accounts file, and fails loudly with the remedy on divergence.
+// See plc-check.mjs for why this is a stop, not a self-heal.
+//
 // @atproto/api is CommonJS, so it is loaded via createRequire.
 
 import { createRequire } from 'node:module'
@@ -28,6 +37,7 @@ const LT_ROOT =
   process.env.LT_ROOT ??
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..')
 import { randomBytes } from 'node:crypto'
+import { derivePlcUrl, assertPlcKnowsSeededDids } from './plc-check.mjs'
 
 const require = createRequire(import.meta.url)
 const { BskyAgent } = require('@atproto/api')
@@ -96,6 +106,23 @@ for (const spec of SPECS) {
   const { did, password, created } = await ensureAccount(spec)
   accounts[spec.key] = { handle: spec.handle, password, did }
   createdAny = createdAny || created
+}
+
+// Divergence gate: the PLC must know every seeded DID before the
+// accounts file is written or success is reported. A throw here
+// exits non-zero with the remedy (plc-check.mjs) and leaves any
+// previous accounts file untouched.
+const plcUrl = derivePlcUrl(PDS_URL, process.env.PLC_URL)
+if (process.env.LT_SEED_SKIP_PLC_CHECK === '1') {
+  console.log('[seed] WARNING: LT_SEED_SKIP_PLC_CHECK=1 — PLC divergence check skipped by operator request')
+} else if (plcUrl) {
+  await assertPlcKnowsSeededDids(accounts, plcUrl)
+  console.log(`[seed] PLC check OK: ${plcUrl} knows both seeded DIDs`)
+} else {
+  console.log(
+    '[seed] WARNING: PDS_URL is not loopback and PLC_URL is unset — cannot derive ' +
+      'the PLC to verify seeded DIDs; set PLC_URL to enable the divergence check',
+  )
 }
 
 await mkdir(dirname(ACCOUNTS_FILE), { recursive: true })
