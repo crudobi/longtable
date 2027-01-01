@@ -406,7 +406,10 @@ export async function resolveAuthorPdsUrlDetailed(
       pathSegments = parts.slice(1).map((p) => decodeURIComponent(p))
       if (
         pathSegments.some(
-          (seg) => !seg || /[/\\@:?#\s\u0000-\u001f]/.test(seg),
+          (seg) =>
+            !seg ||
+            /[/\\@:?#\s]/.test(seg) ||
+            [...seg].some((ch) => ch.charCodeAt(0) < 0x20),
         )
       ) {
         return { status: 'no-pds' }

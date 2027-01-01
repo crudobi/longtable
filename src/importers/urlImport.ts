@@ -120,7 +120,7 @@ function photoUrlRefusal(href: string, pageUrl?: string): string | null {
     return 'it has a username or password embedded in it'
   }
   if (isPrivateOrLoopbackHost(parsed.hostname)) {
-    let pageHost = ''
+    let pageHost: string
     try {
       pageHost = pageUrl ? new URL(pageUrl).hostname : ''
     } catch {
