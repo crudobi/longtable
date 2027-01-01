@@ -453,3 +453,162 @@ test('Sec L15: a real cert serves wss; SIGNAL_PLAINTEXT=1 serves plain ws', asyn
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+// Wave 3 (2026-12-31 review) — M6 bounds + L10 env validation.
+test('L10: garbage numeric env refuses to start instead of NaN', async () => {
+  for (const extraEnv of [{ PORT: 'abc' }, { SIGNAL_MAX_MSGS_PER_IP: 'banana' }]) {
+    const child = spawn(process.execPath, [path.join(HERE, 'server.mjs')], {
+      env: { ...process.env, SIGNAL_PLAINTEXT: '1', PORT: String(freshPort()), ...extraEnv },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.on('data', (d) => { stderr += d.toString() })
+    const code = await waitForExit(child, 5000)
+    assert.equal(code, 1, `env ${JSON.stringify(extraEnv)} must exit 1`)
+    assert.match(stderr, /is not a valid integer/)
+  }
+})
+
+test('M6: oversized topic array is dropped as malformed; normal subscribe still works', async () => {
+  const port = freshPort()
+  const child = spawnOn(port, { SIGNAL_PLAINTEXT: '1' })
+  const connectTo = () => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`)
+    ws.once('open', () => resolve(ws))
+    ws.once('error', reject)
+  })
+  try {
+    await waitForHealthOn(port)
+    const a = await connectTo()
+    const b = await connectTo()
+    try {
+      const received = []
+      a.on('message', (d) => received.push(JSON.parse(d.toString())))
+      // 1001 topics: past MAX_TOPICS_PER_MESSAGE (1000) — whole
+      // message dropped, including the first (valid) topic.
+      a.send(JSON.stringify({
+        type: 'subscribe',
+        topics: ['array-room', ...Array.from({ length: 1000 }, (_, i) => `filler-${i}`)],
+      }))
+      await sleep(150)
+      b.send(JSON.stringify({ type: 'publish', topic: 'array-room', data: { n: 1 } }))
+      await sleep(400)
+      assert.equal(received.length, 0, 'oversized subscribe must not subscribe any topic')
+      // A normal subscribe afterwards works.
+      a.send(JSON.stringify({ type: 'subscribe', topics: ['array-room'] }))
+      await sleep(150)
+      b.send(JSON.stringify({ type: 'publish', topic: 'array-room', data: { n: 2 } }))
+      await sleep(400)
+      assert.equal(received.length, 1)
+      assert.equal(received[0].data.n, 2)
+    } finally {
+      a.close(); b.close()
+    }
+  } finally {
+    await stopServer(child)
+  }
+})
+
+test('M6: per-topic subscriber cap bounds publish fan-out', async () => {
+  const port = freshPort()
+  const child = spawnOn(port, { SIGNAL_PLAINTEXT: '1', SIGNAL_MAX_SUBSCRIBERS_PER_TOPIC: '2' })
+  const connectTo = () => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`)
+    ws.once('open', () => resolve(ws))
+    ws.once('error', reject)
+  })
+  try {
+    await waitForHealthOn(port)
+    const a = await connectTo()
+    const b = await connectTo()
+    const c = await connectTo()
+    try {
+      const gotB = []
+      const gotC = []
+      b.on('message', (d) => gotB.push(JSON.parse(d.toString())))
+      c.on('message', (d) => gotC.push(JSON.parse(d.toString())))
+      a.send(JSON.stringify({ type: 'subscribe', topics: ['cap-room'] }))
+      b.send(JSON.stringify({ type: 'subscribe', topics: ['cap-room'] }))
+      await sleep(150)
+      c.send(JSON.stringify({ type: 'subscribe', topics: ['cap-room'] }))
+      await sleep(150)
+      a.send(JSON.stringify({ type: 'publish', topic: 'cap-room', data: { n: 1 } }))
+      await sleep(400)
+      assert.equal(gotB.length, 1, 'subscriber inside the cap receives')
+      assert.equal(gotC.length, 0, 'subscriber past the cap does not receive')
+    } finally {
+      a.close(); b.close(); c.close()
+    }
+  } finally {
+    await stopServer(child)
+  }
+})
+
+test('M6: per-IP budget windows are pruned after expiry (map does not grow forever)', async () => {
+  const port = freshPort()
+  const child = spawnOn(port, { SIGNAL_PLAINTEXT: '1', SIGNAL_IP_WINDOW_MS: '300' })
+  try {
+    await waitForHealthOn(port)
+    const ws = await new Promise((resolve, reject) => {
+      const s = new WebSocket(`ws://127.0.0.1:${port}`)
+      s.once('open', () => resolve(s))
+      s.once('error', reject)
+    })
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }))
+      await sleep(150)
+      const during = await (await fetch(`http://127.0.0.1:${port}/health`)).json()
+      assert.ok(during.ipWindows >= 1, 'loopback health reports the live IP window')
+      // Window (300ms) + prune interval (300ms): entry must be gone.
+      await sleep(1000)
+      const after = await (await fetch(`http://127.0.0.1:${port}/health`)).json()
+      assert.equal(after.ipWindows, 0, 'expired IP window pruned')
+    } finally {
+      ws.close()
+    }
+  } finally {
+    await stopServer(child)
+  }
+})
+
+test('M6: publish to a stalled receiver is dropped past the buffered cap, not queued unboundedly', async () => {
+  const port = freshPort()
+  const child = spawnOn(port, { SIGNAL_PLAINTEXT: '1', SIGNAL_MAX_BUFFERED_BYTES: '65536' })
+  const connectTo = () => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`)
+    ws.once('open', () => resolve(ws))
+    ws.once('error', reject)
+  })
+  try {
+    await waitForHealthOn(port)
+    const sender = await connectTo()
+    const receiver = await connectTo()
+    try {
+      const received = []
+      receiver.on('message', (d) => received.push(d.length))
+      sender.send(JSON.stringify({ type: 'subscribe', topics: ['bp-room'] }))
+      receiver.send(JSON.stringify({ type: 'subscribe', topics: ['bp-room'] }))
+      await sleep(200)
+      // Stall the receiver at the TCP level, then flood publishes.
+      receiver._socket.pause()
+      const payload = 'x'.repeat(256 * 1024)
+      const SENT = 30
+      for (let i = 0; i < SENT; i++) {
+        sender.send(JSON.stringify({ type: 'publish', topic: 'bp-room', data: payload }))
+      }
+      await sleep(1500)
+      receiver._socket.resume()
+      await sleep(2000)
+      assert.ok(received.length > 0, 'some publishes were relayed before the cap')
+      assert.ok(
+        received.length < SENT,
+        `backpressure must drop past the buffered cap (got ${received.length}/${SENT})`,
+      )
+      assert.equal(child.exitCode, null, 'server stays up under backpressure flood')
+    } finally {
+      sender.close(); receiver.close()
+    }
+  } finally {
+    await stopServer(child)
+  }
+})

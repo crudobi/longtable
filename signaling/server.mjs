@@ -18,6 +18,14 @@
  *    alone still allowed 50 conns x 200 msgs = 1000 msgs/s from one IP).
  *    Excess is dropped, not disconnected — y-webrtc clients are nowhere
  *    near these numbers; they only bite floods.
+ *  - memory/amplification bounds (M6, 2026-12-31 review): the per-IP
+ *    budget map is pruned every window and hard-capped (new IPs past
+ *    the cap share an overflow bucket instead of growing the map);
+ *    a subscribe/unsubscribe message may name at most 1000 topics
+ *    (past that the whole message is dropped as malformed); a topic
+ *    holds at most 256 subscribers; and a publish is not queued to a
+ *    receiver whose socket already buffers over 4 MiB (slow-receiver
+ *    backpressure — signaling is ephemeral, dropping beats OOM).
  *  - no presence leakage (M13): publish relays carry no subscriber
  *    count, and /health reports topic/connection counts only to
  *    loopback callers (local health checks / tests); anyone else gets
@@ -48,7 +56,29 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const PORT = Number(process.env.PORT || 4444)
+// L10 (2026-12-31 review): numeric env vars were Number(...) with no
+// validation — garbage (PORT=abc) became NaN, listen(NaN) picked a
+// random port or threw cryptically, and a NaN rate cap silently
+// disabled the limit (every comparison against NaN is false). Parse
+// strictly: a set-but-invalid value is a loud startup exit, never a
+// silently different server.
+function envInt(name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < min || value > max) {
+    fs.writeSync(
+      2,
+      `[signal] ${name} is not a valid integer in [${min}, ${max}]: ${raw} — refusing to start. Fix the environment.\n`,
+    )
+    process.exit(1)
+  }
+  return value
+}
+const PORT = envInt('PORT', 4444, { min: 0, max: 65535 })
+// Optional listen address (the hub passes bindHost here); default all
+// interfaces, the historical hub shape.
+const HOST = process.env.HOST || undefined
 // TLS cert/key for wss://. The app's WebView is https://localhost, and browsers
 // block insecure ws:// from secure contexts — so the signaling server must speak
 // wss://. Defaults to the e2e fixture cert (SAN IP:10.0.2.2); override via env.
@@ -97,8 +127,14 @@ const RATE_LIMIT_WINDOW_MS = 10_000
 // M13: aggregate per-IP budget (messages per window across ALL
 // connections from one source IP). Overridable for tests via
 // SIGNAL_MAX_MSGS_PER_IP; the production default is 5000/10s.
-const MAX_MSGS_PER_IP = Number(process.env.SIGNAL_MAX_MSGS_PER_IP || 5000)
-const IP_RATE_WINDOW_MS = 10_000
+const MAX_MSGS_PER_IP = envInt('SIGNAL_MAX_MSGS_PER_IP', 5000, { min: 1 })
+const IP_RATE_WINDOW_MS = envInt('SIGNAL_IP_WINDOW_MS', 10_000, { min: 10 })
+// M6 bounds (see header). The env overrides exist for tests and for
+// operators with a reason; defaults are the production bounds.
+const MAX_IP_WINDOWS = envInt('SIGNAL_MAX_IP_WINDOWS', 10_000, { min: 1 })
+const MAX_TOPICS_PER_MESSAGE = envInt('SIGNAL_MAX_TOPICS_PER_MESSAGE', 1000, { min: 1 })
+const MAX_SUBSCRIBERS_PER_TOPIC = envInt('SIGNAL_MAX_SUBSCRIBERS_PER_TOPIC', 256, { min: 1 })
+const MAX_BUFFERED_BYTES = envInt('SIGNAL_MAX_BUFFERED_BYTES', 4 * 1024 * 1024, { min: 1 })
 const PING_INTERVAL = 30000
 const STATS = process.env.SIGNAL_STATS === '1'
 
@@ -113,8 +149,24 @@ let statRateDrops = 0
 let statTopicDrops = 0
 let statMalformedDrops = 0
 let statIpRateDrops = 0
+let statBackpressureDrops = 0
 /** source IP -> { start, count } for the aggregate budget (M13) */
 const msgsByIp = new Map()
+// M6: shared bucket for new IPs arriving while msgsByIp is at its
+// hard cap and nothing in it has expired — they are counted together
+// instead of growing the map without bound under IP churn.
+let ipOverflowWindow = null
+
+/** M6: drop expired per-IP windows. Runs on a timer (below) so the
+ * map cannot accumulate one entry per IP ever seen. */
+function pruneMsgsByIp(now = Date.now()) {
+  for (const [ip, w] of msgsByIp) {
+    if (now - w.start >= IP_RATE_WINDOW_MS) msgsByIp.delete(ip)
+  }
+  if (ipOverflowWindow && now - ipOverflowWindow.start >= IP_RATE_WINDOW_MS) {
+    ipOverflowWindow = null
+  }
+}
 /** source IP -> live connection count (for MAX_CONNS_PER_IP) */
 const connsByIp = new Map()
 
@@ -124,6 +176,16 @@ const connsByIp = new Map()
  */
 const send = (conn, msg) => {
   if (conn.readyState !== WS_OPEN) {
+    return
+  }
+  // M6 backpressure: never queue onto a receiver that is already
+  // buffering past the cap. One connection may publish 200 msgs/10s
+  // of up to 1 MiB each; without this check a slow/stalled receiver
+  // accumulated socket-buffer memory at publish rate x subscriber
+  // count. Signaling is ephemeral (announce/SDP/ICE are re-sent by
+  // the protocol), so dropping for the slow receiver is correct.
+  if (conn.bufferedAmount > MAX_BUFFERED_BYTES) {
+    statBackpressureDrops++
     return
   }
   try {
@@ -186,11 +248,29 @@ const onConnection = (conn, req) => {
     // Checked before parsing — even malformed floods count.
     const ipNow = Date.now()
     const ipWindow = msgsByIp.get(ip)
-    if (!ipWindow || ipNow - ipWindow.start >= IP_RATE_WINDOW_MS) {
+    if (ipWindow && ipNow - ipWindow.start < IP_RATE_WINDOW_MS) {
+      if (++ipWindow.count > MAX_MSGS_PER_IP) {
+        statIpRateDrops++
+        return
+      }
+    } else if (!ipWindow && msgsByIp.size >= MAX_IP_WINDOWS) {
+      // M6 hard cap: prune expired windows first; if the map is
+      // still full, this IP shares the overflow bucket rather than
+      // growing the map. Aggregate overflow past the per-IP budget
+      // is dropped, so a flood cannot buy memory with fresh IPs.
+      pruneMsgsByIp(ipNow)
+      if (msgsByIp.size >= MAX_IP_WINDOWS) {
+        if (!ipOverflowWindow || ipNow - ipOverflowWindow.start >= IP_RATE_WINDOW_MS) {
+          ipOverflowWindow = { start: ipNow, count: 1 }
+        } else if (++ipOverflowWindow.count > MAX_MSGS_PER_IP) {
+          statIpRateDrops++
+          return
+        }
+      } else {
+        msgsByIp.set(ip, { start: ipNow, count: 1 })
+      }
+    } else {
       msgsByIp.set(ip, { start: ipNow, count: 1 })
-    } else if (++ipWindow.count > MAX_MSGS_PER_IP) {
-      statIpRateDrops++
-      return
     }
     const now = Date.now()
     if (now - rateWindowStart >= RATE_LIMIT_WINDOW_MS) {
@@ -213,7 +293,11 @@ const onConnection = (conn, req) => {
     switch (msg.type) {
       case 'subscribe':
         if (process.env.SIGNAL_DEBUG) console.log('[signal] subscribe', msg.topics);
-        if (!Array.isArray(msg.topics)) {
+        // M6: the topic ARRAY count is bounded too — the 1 MiB frame
+        // cap alone allowed ~4000 topic strings per message, each
+        // allocating a topic set. Past the bound the whole message
+        // is malformed (a real client subscribes to a handful).
+        if (!Array.isArray(msg.topics) || msg.topics.length > MAX_TOPICS_PER_MESSAGE) {
           statMalformedDrops++
           break
         }
@@ -230,12 +314,19 @@ const onConnection = (conn, req) => {
             set = new Set()
             topics.set(t, set)
           }
+          // M6: bound publish amplification — one publish fans out
+          // to every subscriber, so a topic's subscriber count is
+          // capped (rooms are pairs/small groups; 256 is generous).
+          if (!set.has(conn) && set.size >= MAX_SUBSCRIBERS_PER_TOPIC) {
+            statTopicDrops++
+            continue
+          }
           set.add(conn)
           subscribed.add(t)
         }
         break
       case 'unsubscribe':
-        if (!Array.isArray(msg.topics)) {
+        if (!Array.isArray(msg.topics) || msg.topics.length > MAX_TOPICS_PER_MESSAGE) {
           statMalformedDrops++
           break
         }
@@ -353,7 +444,7 @@ const requestHandler = (req, res) => {
     const liveConnections = [...connsByIp.values()].reduce((a, b) => a + b, 0)
     const body = JSON.stringify(
       isLoopback(req)
-        ? { ok: true, topics: topics.size, connections: liveConnections }
+        ? { ok: true, topics: topics.size, connections: liveConnections, ipWindows: msgsByIp.size }
         : { ok: true },
     )
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -379,14 +470,20 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req))
 })
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
   console.log(
-    `longtable signaling server listening on :${PORT} (${useTls ? 'wss' : 'ws'})`,
+    `longtable signaling server listening on ${HOST ?? '*'}:${PORT} (${useTls ? 'wss' : 'ws'})`,
   )
 })
 
+// M6: prune expired per-IP budget windows every window so msgsByIp
+// holds at most one window's worth of source IPs (plus the hard cap
+// above for the within-window flood case). Unref'd: never keeps the
+// process alive on its own.
+setInterval(() => pruneMsgsByIp(), IP_RATE_WINDOW_MS).unref()
+
 if (STATS) {
   setInterval(() => {
-    console.log(`stats: topics=${topics.size} connections=${statConns} publishes=${statPublishes} rateDrops=${statRateDrops} ipRateDrops=${statIpRateDrops} topicDrops=${statTopicDrops} malformedDrops=${statMalformedDrops}`)
+    console.log(`stats: topics=${topics.size} connections=${statConns} publishes=${statPublishes} rateDrops=${statRateDrops} ipRateDrops=${statIpRateDrops} topicDrops=${statTopicDrops} malformedDrops=${statMalformedDrops} backpressureDrops=${statBackpressureDrops} ipWindows=${msgsByIp.size}`)
   }, 5000).unref()
 }
