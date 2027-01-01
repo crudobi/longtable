@@ -3,6 +3,10 @@ import { blobToDataUrl, MAX_PHOTO_BYTES } from './photoImport'
 import { normalizeRecipeYield, normalizeTags } from './contract'
 import { stepsFromInstructions } from './howtoSteps'
 import { isoDurationToMinutes } from './isoDuration'
+import { isPrivateOrLoopbackHost } from '../hubs/endpointUrls'
+
+/** Re-exported for tests/callers; defined in endpointUrls (L6/L7 share it). */
+export { isPrivateOrLoopbackHost }
 
 /**
  * URL recipe importer.
@@ -94,43 +98,6 @@ function normalizeUrl(raw: string): string {
   } catch {
     throw new UrlImportError('parse', 'That does not look like a valid URL.')
   }
-}
-
-/**
- * Whether a hostname names a private, loopback, or link-local
- * address (M7) — the hosts a page-chosen photo URL must not reach
- * unless the user-entered page is on the same host. Covers the
- * RFC1918 ranges, loopback (127/8, ::1, localhost), link-local
- * (169.254/16, fe80::/10), CGNAT (100.64/10), ULA (fc00::/7),
- * 0/8, and mDNS-style `.local` names. A public name that RESOLVES
- * to a private address is not detectable here (see header).
- */
-export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
-    return true
-  }
-  if (host.includes(':')) {
-    // IPv6 literal (URL.hostname keeps it bracketed; stripped above).
-    if (host === '::1' || host === '::') return true
-    const first = host.split(':')[0]
-    const head = parseInt(first || '0', 16)
-    if ((head & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
-    if ((head & 0xfe00) === 0xfc00) return true // fc00::/7 unique-local
-    // IPv4-mapped ::ffff:a.b.c.d — judge the embedded IPv4.
-    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-    if (mapped) return isPrivateOrLoopbackHost(mapped[1])
-    return false
-  }
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
-  if (!v4) return false
-  const [a, b] = [Number(v4[1]), Number(v4[2])]
-  if (a === 0 || a === 10 || a === 127) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && b === 168) return true
-  if (a === 169 && b === 254) return true
-  if (a === 100 && b >= 64 && b <= 127) return true
-  return false
 }
 
 /**

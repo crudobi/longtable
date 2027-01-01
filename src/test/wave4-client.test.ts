@@ -280,3 +280,141 @@ describe('L8: share signaling validation', () => {
     }
   })
 })
+
+import { signDetached } from '../identity/identity'
+import { u8ToBase64, utf8ToU8 } from '../identity/codec'
+import {
+  fetchAuthorBinding,
+  resolveAuthorPdsUrlDetailed,
+} from '../public/binding'
+import {
+  pubkeyBindingMessage,
+  pubkeyRkeyForDeviceDid,
+} from '../public/publish'
+
+describe('L6: binding hint fallback and did:web sanitization', () => {
+  const ACCT = 'did:plc:l6testacct'
+  const HINT_PDS = 'http://localhost:2583'
+
+  async function bindingFetch(plc: (url: string) => Response | null) {
+    const identity = await identityFromSeed(new Uint8Array(32).fill(51))
+    const devicePublicKey = u8ToBase64(identity.publicKey)
+    const record = {
+      $type: 'kitchen.longtable.pubkey',
+      deviceDid: identity.did,
+      devicePublicKey,
+      signature: u8ToBase64(
+        await signDetached(
+          identity,
+          utf8ToU8(pubkeyBindingMessage(ACCT, identity.did, devicePublicKey)),
+        ),
+      ),
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }
+    const rkey = await pubkeyRkeyForDeviceDid(identity.did)
+    const calls: string[] = []
+    const fetchFn = async (url: string): Promise<Response> => {
+      calls.push(url)
+      const fromPlc = plc(url)
+      if (fromPlc) return fromPlc
+      if (url.includes('com.atproto.repo.getRecord')) {
+        return new Response(
+          JSON.stringify({
+            uri: `at://${ACCT}/kitchen.longtable.pubkey/${rkey}`,
+            value: record,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    }
+    return { identity, fetchFn, calls }
+  }
+  const json = (obj: unknown, status = 200) =>
+    new Response(JSON.stringify(obj), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  const plcDoc = (pds: string) =>
+    json({
+      id: ACCT,
+      service: [
+        { id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: pds },
+      ],
+    })
+
+  it('PLC 404 + hint binding is hint-unverified, never authoritative', async () => {
+    const { identity, fetchFn } = await bindingFetch((url) =>
+      url.startsWith('https://plc.directory/')
+        ? json({ error: 'not found' }, 404)
+        : null,
+    )
+    const binding = await fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+      authorPdsUrl: HINT_PDS,
+    })
+    expect(binding.attribution).toBe('hint-unverified')
+  })
+
+  it('PLC 404 with no hint is binding-not-registered', async () => {
+    const { identity, fetchFn } = await bindingFetch((url) =>
+      url.startsWith('https://plc.directory/')
+        ? json({ error: 'not found' }, 404)
+        : null,
+    )
+    await expect(fetchAuthorBinding(ACCT, identity.did, fetchFn)).rejects.toMatchObject({
+      reason: 'binding-not-registered',
+    })
+  })
+
+  it('F6 ordering: hub PLC 404 falls through to public PLC authority', async () => {
+    const { identity, fetchFn } = await bindingFetch((url) => {
+      if (url.startsWith('http://localhost:2582/')) return json({ error: 'nf' }, 404)
+      if (url.startsWith('https://plc.directory/')) return plcDoc(HINT_PDS)
+      return null
+    })
+    const binding = await fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+      plcUrls: ['http://localhost:2582', 'https://plc.directory'],
+      authorPdsUrl: 'http://localhost:9999',
+    })
+    expect(binding.attribution).toBe('authoritative')
+  })
+
+  it('F6 ordering: an inconclusive hub PLC poisons to binding-unknown, hint untouched', async () => {
+    const { identity, fetchFn, calls } = await bindingFetch((url) => {
+      if (url.startsWith('http://localhost:2582/')) return json({ error: 'boom' }, 500)
+      if (url.startsWith('https://plc.directory/')) return json({ error: 'nf' }, 404)
+      return null
+    })
+    await expect(
+      fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+        plcUrls: ['http://localhost:2582', 'https://plc.directory'],
+        authorPdsUrl: HINT_PDS,
+      }),
+    ).rejects.toMatchObject({ reason: 'binding-unknown' })
+    expect(calls.some((u) => u.includes('getRecord'))).toBe(false)
+  })
+
+  it('did:web segments cannot reshape the fetched URL; LAN hosts refused', async () => {
+    const fetched: string[] = []
+    const fetchFn = async (url: string): Promise<Response> => {
+      fetched.push(url)
+      return json({ id: 'x', service: [] })
+    }
+    for (const did of [
+      'did:web:example.com%2Fevil',
+      'did:web:user%40example.com',
+      'did:web:example.com:..%2Fadmin',
+      'did:web:192.168.1.1',
+      'did:web:localhost',
+      'did:web:example.com%3Aabc',
+    ]) {
+      const res = await resolveAuthorPdsUrlDetailed(did, fetchFn)
+      expect(res.status, did).toBe('no-pds')
+    }
+    expect(fetched).toEqual([])
+    // A legitimate did:web with path still resolves, canonically encoded.
+    const ok = await resolveAuthorPdsUrlDetailed('did:web:example.com:users:alice', fetchFn)
+    expect(fetched).toEqual(['https://example.com/users/alice/.well-known/did.json'])
+    expect(ok.status).toBe('unavailable') // doc id mismatch in this stub
+  })
+})

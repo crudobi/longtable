@@ -121,12 +121,16 @@ export type PublicRecipe = RecipeRecord & {
   uri?: string
   deviceKey?: string
   /**
-   * How the device binding was verified (S3/H-N4): 'pds' means the
-   * client fetched the binding record from the author's PDS and
-   * verified its signature itself. Absent only for records that
+   * How the device binding was verified (S3/H-N4 + L6): 'pds' means
+   * the binding came from the PDS named by the author's DID
+   * document — attribution established. 'hint-unverified' means no
+   * DID document named a PDS (the DID may not be registered at
+   * all) and the binding came from the fallback hint PDS: the
+   * recipe signature is self-consistent, but authorship is NOT
+   * verified and the UI must say so. Absent only for records that
    * predate this check.
    */
-  bindingVerifiedVia?: 'pds'
+  bindingVerifiedVia?: 'pds' | 'hint-unverified'
   /**
    * Trust-on-first-use pin state at open time: true when this author+
    * device was already pinned from an earlier sighting, false on
@@ -330,6 +334,11 @@ export class RecipeVerificationError extends Error {
 
 function verificationMessage(reason: RecipeVerificationReason): string {
   switch (reason) {
+    case 'binding-not-registered':
+      return (
+        'This recipe\'s author is not registered in the directory, so ' +
+        'it could not be verified as genuine and was not shown.'
+      )
     case 'binding-not-found':
       return (
         'No device binding was found for this recipe\'s author on their ' +
@@ -660,8 +669,18 @@ export async function fetchPublicRecipe(
     const pinStore = options.pinStore ?? defaultPinStore()
     const seenBefore =
       devicePinState(pinStore, full.did, full.deviceDid) === 'known'
-    recordDevicePin(pinStore, full.did, full.deviceDid)
-    return { ...full, bindingVerifiedVia: 'pds', deviceSeenBefore: seenBefore }
+    // L6: only an authoritative binding earns a TOFU pin — pinning a
+    // hint-unverified device would launder it into a "known device"
+    // on the next sighting.
+    if (binding.attribution === 'authoritative') {
+      recordDevicePin(pinStore, full.did, full.deviceDid)
+    }
+    return {
+      ...full,
+      bindingVerifiedVia:
+        binding.attribution === 'authoritative' ? 'pds' : 'hint-unverified',
+      deviceSeenBefore: seenBefore,
+    }
   }
   throw new AtprotoError(`public recipe not found (${lastStatus})`, lastStatus || 404)
 }

@@ -98,6 +98,17 @@ export function PublicRecipeView({
               : ''}
         </p>
       )}
+      {/* L6: no DID document named a PDS for this author (the DID may
+          not be registered), so the binding came from the fallback
+          server and authorship is unverified — say so plainly instead
+          of showing the verified badge. */}
+      {record.bindingVerifiedVia === 'hint-unverified' && (
+        <p className="status" data-testid="public-device-unverified">
+          Author not verified — this author is not registered in the
+          directory, so the recipe&apos;s authorship could not be
+          confirmed. Treat the author name as unproven.
+        </p>
+      )}
       {record.description && <p>{record.description}</p>}
       <div className="times">
         <span>
