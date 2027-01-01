@@ -284,7 +284,7 @@ export function ImportPanel({ onClose, onImported, ownDid }: Props) {
             {busy ? 'Importing…' : 'Import'}
           </button>
           <button className="ghost" data-testid="close-import" onClick={onClose}>
-            Done
+            Close
           </button>
         </div>
       </div>

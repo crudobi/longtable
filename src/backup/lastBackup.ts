@@ -17,6 +17,20 @@
  */
 import type { KeyValueStore } from '../store/recipes'
 
+/**
+ * Local-calendar date stamp (YYYY-MM-DD) for a backup/export
+ * filename (U-L6). The panel shows the last-backup date in local
+ * time, so the filename must too — slicing the UTC ISO string put
+ * tomorrow's date on an evening backup. Unparseable input falls
+ * back to its first 10 chars, as before.
+ */
+export function localDateStamp(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
 export interface LastBackupRecord {
   /** ISO-8601 time the backup file was created. */
   at: string

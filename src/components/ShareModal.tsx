@@ -50,7 +50,7 @@ export function ShareModal({ payload, onClose, onStopSharing }: Props) {
           to receive the recipe. Edits sync directly between your devices.
         </p>
         <div className="qr-wrap">
-          <QRCode value={code} size={220} data-testid="share-qr" />
+          <QRCode value={code} size={264} level="L" data-testid="share-qr" />
         </div>
         {peerError ? (
           <p className="status error" data-testid="share-peer-error">
@@ -85,7 +85,7 @@ export function ShareModal({ payload, onClose, onStopSharing }: Props) {
             Stop sharing
           </button>
           <button className="ghost" data-testid="close-share" onClick={onClose}>
-            Done
+            Close
           </button>
         </div>
       </div>

@@ -35,6 +35,7 @@ import { getRecipeProvenance } from '../friends/provenance'
 import { getOrCreateIndex, getRecipe, listRecipes } from '../store/recipes'
 import type { YjsStore } from '../store/repo'
 import type { Recipe } from '../types'
+import { localDateStamp } from './lastBackup'
 
 export const EXPORT_FORMAT = 'longtable-json' as const
 export const EXPORT_VERSION = 1 as const
@@ -363,5 +364,5 @@ export async function collectExport(
 
 /** Suggested filename for a download/share, e.g. `longtable-export-2026-11-21.json`. */
 export function exportFileName(exportedAt: string = new Date().toISOString()): string {
-  return `longtable-export-${exportedAt.slice(0, 10)}.json`
+  return `longtable-export-${localDateStamp(exportedAt)}.json`
 }

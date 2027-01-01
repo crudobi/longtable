@@ -19,6 +19,7 @@ import {
   type LastBackupRecord,
 } from '../backup/lastBackup'
 import { backdropClickProps, useModalBehavior } from './modalShell'
+import { platformCopy } from '../platform'
 
 interface Props {
   /**
@@ -272,10 +273,10 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
       <div className="modal modal-wide" role="dialog" aria-label="Backup and restore" ref={dialogRef} tabIndex={-1}>
         <h2>Backup &amp; restore</h2>
         <p className="muted">
-          Your recipes, friends, and identity live only on this device —
-          there is no cloud copy. If the phone is lost, they are lost with
-          it, unless you have a backup file. Make one now, keep it
-          somewhere safe, and keep its passphrase somewhere separate.
+          Your recipes, friends, and identity live only on {platformCopy().device} —
+          there is no cloud copy. {platformCopy().lossWarning} Make a
+          backup file now, keep it somewhere safe, and keep its
+          passphrase somewhere separate.
         </p>
         <p className="muted" data-testid="last-backup-line">
           {lastBackup
@@ -287,44 +288,7 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
             ` You've added ${recipeCount - lastBackup.recipeCount} recipe${recipeCount - lastBackup.recipeCount === 1 ? '' : 's'} since then — back up again so the new ones are safe too.`}
         </p>
 
-        <h3>Export recipes (.json)</h3>
-        <p className="muted">
-          A readable file with your recipes and your friends by name and
-          DID. It opens in the app&apos;s Import panel. It is{' '}
-          <strong>not</strong> a full backup: it holds no identity key, no
-          key vault, and no pair secrets, so friends-only shares
-          can&apos;t be restored from it alone. And it is{' '}
-          <strong>plaintext</strong>: friends-only recipes are in it in
-          full, so anyone holding the file can read their contents.
-          A friends-only recipe imported back from it comes in as
-          private, with no share keys — re-share it from the original
-          if friends should see it.
-        </p>
-        <div className="modal-actions">
-          <button className="primary" data-testid="export-recipes" disabled={busy || mustReload} onClick={() => void doExport()}>
-            {busy ? 'Working…' : 'Export recipes'}
-          </button>
-        </div>
-
         <h3>Encrypted backup (.ltbackup)</h3>
-        <p className="muted">
-          Identity key, friends and pair secrets, key vault, shares,
-          all recipes, the publications list, and the secondary security
-          state (used invites, pending revocations, device pins, and
-          which recipes you received from friends). Protected by a
-          passphrase only you know — it is never stored on this device,
-          and without it the backup cannot be opened. There is no
-          recovery. Not in the backup: hub configuration, the publishing
-          sign-in, the public records themselves (they live on the
-          publishing server), and local API settings — those need
-          re-entering or re-signing after a restore.
-          {!identity && (
-            <>
-              {' '}Creating a backup needs a working device identity, so
-              it is unavailable until the identity is restored below.
-            </>
-          )}
-        </p>
         <label className="field-label" htmlFor="backup-passphrase">Backup passphrase</label>
         <input
           id="backup-passphrase"
@@ -359,15 +323,56 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
             {busy ? 'Working…' : 'Create encrypted backup'}
           </button>
         </div>
+        <details className="modal-details">
+          <summary>What’s in the encrypted backup — and what isn’t</summary>
+          <p className="muted">
+            Identity key, friends and pair secrets, key vault, shares,
+            all recipes, the publications list, and the secondary security
+            state (used invites, pending revocations, device pins, and
+            which recipes you received from friends). Protected by a
+            passphrase only you know — it is never stored on this device,
+            and without it the backup cannot be opened. There is no
+            recovery. Not in the backup: hub configuration, the publishing
+            sign-in, the public records themselves (they live on the
+            publishing server), and local API settings — those need
+            re-entering or re-signing after a restore.
+            {!identity && (
+              <>
+                {' '}Creating a backup needs a working device identity, so
+                it is unavailable until the identity is restored below.
+              </>
+            )}
+          </p>
+        </details>
+
+        <h3>Export recipes (.json)</h3>
+        <p className="muted">
+          A readable file with your recipes and your friends by name and
+          DID — <strong>not</strong> a full backup, and{' '}
+          <strong>plaintext</strong>.
+        </p>
+        <div className="modal-actions">
+          <button className="primary" data-testid="export-recipes" disabled={busy || mustReload} onClick={() => void doExport()}>
+            {busy ? 'Working…' : 'Export recipes'}
+          </button>
+        </div>
+        <details className="modal-details">
+          <summary>What an export does and doesn’t hold</summary>
+          <p className="muted">
+            It opens in the app&apos;s Import panel. It holds no identity
+            key, no key vault, and no pair secrets, so friends-only shares
+            can&apos;t be restored from it alone. And it is plaintext:
+            friends-only recipes are in it in full, so anyone holding the
+            file can read their contents. A friends-only recipe imported
+            back from it comes in as private, with no share keys —
+            re-share it from the original if friends should see it.
+          </p>
+        </details>
 
         <h3>Restore from a backup</h3>
         <p className="muted">
           Restoring <strong>replaces everything on this device</strong>{' '}
-          — recipes, friends, shares, and identity — with what is in the
-          backup file. A wrong passphrase or a damaged file is caught
-          before the replacement starts, so the restore refuses and your
-          current data stays as it is. If something goes wrong once the
-          replacement has started, the app puts your previous data back.
+          with what is in the backup file.
         </p>
         <label className="field-label" htmlFor="restore-file">Backup file</label>
         <input
@@ -413,9 +418,18 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
             </button>
           )}
           <button className="ghost" data-testid="close-backup" disabled={mustReload} onClick={onClose}>
-            Done
+            Close
           </button>
         </div>
+        <details className="modal-details">
+          <summary>How restore protects your current data</summary>
+          <p className="muted">
+            A wrong passphrase or a damaged file is caught before the
+            replacement starts, so the restore refuses and your current
+            data stays as it is. If something goes wrong once the
+            replacement has started, the app puts your previous data back.
+          </p>
+        </details>
 
         {result && (
           <p className="status" data-testid="backup-result">{result}</p>

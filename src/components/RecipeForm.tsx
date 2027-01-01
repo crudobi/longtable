@@ -10,6 +10,11 @@ import { MAX_RECIPE_MINUTES } from '../types'
 interface Props {
   initial: RecipeInput
   heading: string
+  /**
+   * Offer "Import from a web page…" (U-L3). Only for a NEW recipe:
+   * in the edit form it implied replacing the recipe being edited.
+   */
+  showUrlImport?: boolean
   /** May be async; a rejection is shown in the form and nothing navigates. */
   onSave: (input: RecipeInput) => Promise<void> | void
   onCancel: () => void
@@ -45,7 +50,29 @@ export function parseMinutes(raw: string): number | undefined {
   return parseMinutesDetail(raw).value
 }
 
-export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
+/**
+ * U-M4: a completely empty recipe (no title, no ingredients, no
+ * steps — and no photos/description either) must not save silently
+ * as junk "Untitled". Anything with real content saves as before,
+ * including a title-only or ingredients-only recipe.
+ */
+export function isCompletelyEmptyRecipe(input: {
+  title: string
+  ingredients: string[]
+  steps: string[]
+  photos?: string[]
+  description?: string
+}): boolean {
+  return (
+    input.title.trim() === '' &&
+    input.ingredients.every((s) => s.trim() === '') &&
+    input.steps.every((s) => s.trim() === '') &&
+    (input.photos ?? []).length === 0 &&
+    (input.description ?? '').trim() === ''
+  )
+}
+
+export function RecipeForm({ initial, heading, showUrlImport = true, onSave, onCancel }: Props) {
   const [title, setTitle] = useState(initial.title)
   const [ingredients, setIngredients] = useState<string[]>(initial.ingredients)
   const [steps, setSteps] = useState<string[]>(initial.steps)
@@ -173,6 +200,27 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
     // the recipe twice. A failure stays on the form, in plain words —
     // it used to vanish as an unhandled rejection.
     if (saving) return
+    // U-M4: refuse a completely empty recipe instead of silently
+    // creating "Untitled" junk. Typed-but-not-added ingredient/step
+    // drafts count as content and are included, not dropped.
+    const allIngredients = ingredientDraft.trim()
+      ? [...ingredients, ingredientDraft.trim()]
+      : ingredients
+    const allSteps = stepDraft.trim() ? [...steps, stepDraft.trim()] : steps
+    if (
+      isCompletelyEmptyRecipe({
+        title,
+        ingredients: allIngredients,
+        steps: allSteps,
+        photos,
+        description,
+      })
+    ) {
+      setSaveError(
+        'This recipe is empty — give it a name, or add an ingredient or a step, before saving.',
+      )
+      return
+    }
     setSaving(true)
     setSaveError(null)
     try {
@@ -182,8 +230,8 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
         .filter((t) => t.length > 0)
       await onSave({
         title: title.trim(),
-        ingredients,
-        steps,
+        ingredients: allIngredients,
+        steps: allSteps,
         photos,
         prepMinutes: parseMinutesDetail(prep).value,
         cookMinutes: parseMinutesDetail(cook).value,
@@ -250,9 +298,11 @@ export function RecipeForm({ initial, heading, onSave, onCancel }: Props) {
         </p>
       )}
 
-      <button className="import-link" data-testid="import-url" onClick={() => setImportOpen(true)}>
-        Import from a web page…
-      </button>
+      {showUrlImport && (
+        <button className="import-link" data-testid="import-url" onClick={() => setImportOpen(true)}>
+          Import from a web page…
+        </button>
+      )}
       {importOpen && (
         <UrlImportDialog onImport={applyImport} onClose={() => setImportOpen(false)} />
       )}
