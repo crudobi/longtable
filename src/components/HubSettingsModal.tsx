@@ -37,6 +37,7 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
   const [turnPass, setTurnPass] = useState('')
   const [appview, setAppview] = useState('')
   const [pds, setPds] = useState('')
+  const [plc, setPlc] = useState('')
   const [inviteLink, setInviteLink] = useState('')
   // Per-hub reachability (Wave 7, U-M12) — see probeHub below.
   const [reachability, setReachability] = useState<Record<string, 'checking' | 'reachable' | 'unreachable'>>({})
@@ -115,6 +116,7 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
         turnCredential: turnPass || undefined,
         appviewUrl: appview.trim(),
         pdsUrl: pds.trim(),
+        plcUrl: plc.trim() || undefined,
       })
       setName('')
       setSignaling('')
@@ -123,6 +125,7 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
       setTurnPass('')
       setAppview('')
       setPds('')
+      setPlc('')
       setError('')
       refresh()
       onChanged?.()
@@ -256,6 +259,14 @@ export function HubSettingsModal({ onClose, onChanged }: Props) {
         <label className="field-label" htmlFor="hub-pds">Publishing (PDS) URL</label>
         <input id="hub-pds" type="url" placeholder="https://hub.example:2584" data-testid="field-hub-pds" value={pds}
           onChange={(e) => setPds(e.target.value)} />
+        <label className="field-label" htmlFor="hub-plc">PLC URL (optional)</label>
+        <input id="hub-plc" type="url" placeholder="https://hub.example:2582" data-testid="field-hub-plc" value={plc}
+          onChange={(e) => setPlc(e.target.value)} />
+        <p className="muted">
+          If this hub runs its own publishing server, its PLC address lets
+          Discover verify this hub&apos;s authors locally instead of asking
+          the public directory about them.
+        </p>
 
         {error && <p className="status error" data-testid="hubs-error">{error}</p>}
 

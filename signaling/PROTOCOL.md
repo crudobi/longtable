@@ -96,6 +96,12 @@ but must not break them):
   across all its connections (so opening 50 connections cannot
   multiply the flood capacity 50x). Excess is dropped, not
   disconnected.
+- Memory/amplification bounds (M6): the per-IP budget map is pruned
+  every window and hard-capped at 10000 entries (new IPs past the cap
+  share an overflow bucket); one subscribe/unsubscribe message may
+  name at most 1000 topics; a topic holds at most 256 subscribers
+  (publish fan-out bound); a publish is not queued to a receiver
+  already buffering over 4 MiB (slow-receiver backpressure).
 - Presence: publish relays carry no subscriber count, and `/health`
   reports topic/connection counts to loopback callers only — a remote
   caller gets `{ok:true}` and nothing enumerable.

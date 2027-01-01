@@ -119,19 +119,19 @@ skipped entirely (`budgetExceeded: true` in the result, counted in
 stats).
 
 Two exceptions to the sweep, both fail-closed the other way. First, NO
-pubkey binding at all (`missing-binding`: no binding record at any
-accepted rkey in the fetched CAR) is ambiguous — a binding commit may
-not have arrived yet, the CAR may be partial, or the publisher may
-have no binding at all — so reconcile rejects the DID's new records
-but SKIPS the sweep-delete and keeps previously-verified rows until
-they are re-verified (N1 / M-N5). A recipe whose device has no binding
-while OTHER devices are bound is different: that device specifically
-is unbound (its binding was deleted or never existed), so its records
-are rejected and their rows ARE swept. Any other binding failure
-(invalid key, bad binding signature, key mismatch) is positive
-evidence the binding is wrong, so the sweep runs as before. A
-verified-EMPTY repo state (no binding and no recipe records) is the
-author's deletion, so its sweep runs too. Second, reconcile fires on
+*verified* pubkey binding — none present (`missing-binding`), or every
+binding record present-but-invalid (corrupt/rotated key, bad binding
+signature, key mismatch) — is ambiguous: a binding commit may not have
+arrived yet, the CAR may be partial, or a rotation may be in flight.
+Reconcile rejects the DID's new records but SKIPS the sweep-delete and
+keeps previously-verified rows (and their media) until they are
+re-verified (N1 / M-N5; the present-but-invalid half is M4 of the
+2026-12-31 review — it used to purge the author's whole indexed
+presence). A recipe whose device has no binding while OTHER devices
+are bound is different: that device specifically is unbound (its
+binding was deleted or never existed), so its records are rejected
+and their rows ARE swept. A verified-EMPTY repo state (no binding and
+no recipe records) is the author's deletion, so its sweep runs too. Second, reconcile fires on
 firehose events only by default,
 which never heals a dormant author — so a **startup reconcile** plus an
 **hourly periodic sweep** (`reconcileAllDids`, interval
@@ -153,9 +153,12 @@ current PDS, or an indexed DID is still present on the PDS
 continues loudly — only a confirmed PDS history restart (reseed:
 no indexed DID left on the PDS) auto-resets, backing the cursor
 file up and deleting it exactly as the manual workaround does. The
-endpoint check reads the cursor file as it stood before the close
-handler's forced save re-records the current endpoint, so a changed
-endpoint is never erased by that save. The
+endpoint check is never erased by a save: while the stored endpoint
+differs from the current PDS and no commit frame has proven the
+current endpoint accepted the cursor, saves preserve the stored
+endpoint (M2, 2026-12-31 review). A confirmed reseed auto-reset also
+re-arms after a fresh cursor is established, so a second reseed in
+the same process resets again instead of wedging (M3). The
 firehose sequence is a database counter, not a timestamp, so clock
 skew cannot cause a FutureCursor error. The sweep only revisits
 DIDs already in the index; the cursor resumes the live feed.
@@ -339,7 +342,13 @@ npm run test:e2e  # e2e/appview.e2e.mjs against the live local testnet:
                   # Needs the testnet up + accounts at
                   # <LT_ROOT>/ops/longtable-atproto/accounts.json
                   # (or PDS_URL/PLC_URL/ACCOUNTS_FILE for an isolated
-                  # testnet on other ports).
+                  # testnet on other ports). Publishes via putRecord
+                  # at rkey=longtableId, exactly like the app (S16).
+                  # CI runs this as the appview-e2e stage after
+                  # fleet-provision + the emulator proofs, on
+                  # APPVIEW_E2E_PORT=3219 (the fleet TLS proxy holds
+                  # the 3211 default) — F4, 2026-12-31 review: it
+                  # previously rotted unrun against ingest changes.
 ```
 
 ## Layout

@@ -118,8 +118,18 @@ describe('Wave 6 NEW-M13: firehose reconcile coalescing', () => {
       expect(ingestor.handleFrame(frame(), body(OTHER))).toBe(true)
       expect(ingestor.queuedReconciles).toBe(2)
       release()
+      // F4 follow-through (2026-12-31 review): the coalesced second
+      // frame marked the DID dirty — the in-flight reconcile may have
+      // listed the repo before that commit landed — so ONE follow-up
+      // reconcile runs after the queue drains. (The old expectation
+      // [DID, OTHER] pinned the lost-commit race the revived AppView
+      // e2e exposed.)
+      const deadline = Date.now() + 5000
+      while (calls.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
       await ingestor.pending
-      expect(calls).toEqual([DID, OTHER])
+      expect(calls).toEqual([DID, OTHER, DID])
       expect(ingestor.queuedReconciles).toBe(0)
     } finally {
       index.close()

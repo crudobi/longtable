@@ -17,21 +17,33 @@
 # 10.0.2.2 — Android emulator host-loopback alias (audit b3). Same on
 # every machine; carries no information about the dev network.
 *	^10\.0\.2\.2$
-# TURN deny-list ranges in hub/hub.mjs (audit b2). IETF-reserved
-# ranges, identical on every network; not the dev LAN. Each range is
-# written start-end, so both endpoint addresses need an entry.
-hub/hub.mjs	^10\.0\.0\.0$
-hub/hub.mjs	^10\.255\.255\.255$
-hub/hub.mjs	^172\.16\.0\.0$
-hub/hub.mjs	^172\.31\.255\.255$
-hub/hub.mjs	^192\.168\.0\.0$
-hub/hub.mjs	^192\.168\.255\.255$
-# Q20 carve-out (2026-11-29): the 10/8 split adds two more endpoints (audit b2).
-hub/hub.mjs	^10\.0\.1\.255$
-hub/hub.mjs	^10\.0\.3\.0$
+# TURN deny-list ranges in hub/turn-config.mjs (audit b2; moved out
+# of hub/hub.mjs in Wave 3 M1 so deny-list generation is unit-tested).
+# IETF-reserved ranges, identical on every network; not the dev LAN.
+# Each range is written start-end, so both endpoint addresses need
+# an entry. The two split endpoints below are the Q20
+# emulator carve-out, now config-gated default-off (M1).
+hub/turn-config.mjs	^10\.0\.0\.0$
+hub/turn-config.mjs	^10\.255\.255\.255$
+hub/turn-config.mjs	^172\.16\.0\.0$
+hub/turn-config.mjs	^172\.31\.255\.255$
+hub/turn-config.mjs	^192\.168\.0\.0$
+hub/turn-config.mjs	^192\.168\.255\.255$
+hub/turn-config.mjs	^10\.0\.1\.255$
+hub/turn-config.mjs	^10\.0\.3\.0$
+# The same deny-list endpoints asserted in the turn-config unit
+# tests (M1 gating pins) — same reserved ranges, test file only.
+hub/turn-config.test.mjs	^10\.0\.0\.0$
+hub/turn-config.test.mjs	^10\.255\.255\.255$
+hub/turn-config.test.mjs	^172\.16\.0\.0$
+hub/turn-config.test.mjs	^172\.31\.255\.255$
+hub/turn-config.test.mjs	^192\.168\.0\.0$
+hub/turn-config.test.mjs	^192\.168\.255\.255$
+hub/turn-config.test.mjs	^10\.0\.1\.255$
+hub/turn-config.test.mjs	^10\.0\.3\.0$
 # TURN deny-list ranges in e2e/run-fleet.sh (Wave 4 merge fixup,
 # 2026-11-21): the test-rig TURN relay's denied-peer-ip list (M17) is
-# the SAME ranges as hub/hub.mjs DENIED_PEER_RANGES above (audit b2) —
+# the SAME ranges as hub/turn-config.mjs deniedPeerRanges above (audit b2) —
 # IETF-reserved ranges, identical on every network; not the dev LAN.
 # The merge is the first tree holding both 4C's deny lines and 4E's
 # pinned scanner, which is why CI failed at secret-scan on e61ff93.
@@ -41,6 +53,11 @@ e2e/run-fleet.sh	^172\.16\.0\.0$
 e2e/run-fleet.sh	^172\.31\.255\.255$
 e2e/run-fleet.sh	^192\.168\.0\.0$
 e2e/run-fleet.sh	^192\.168\.255\.255$
+# L4/M1 (2026-12-31 review): the fleet rig TURN now writes the same
+# emulator-subnet split as a carve-out-enabled hub (rig-only coturn),
+# adding the two split endpoints — same reserved ranges as above.
+e2e/run-fleet.sh	^10\.0\.1\.255$
+e2e/run-fleet.sh	^10\.0\.3\.0$
 # GitHub SSH remote user@host. Public service endpoint, not a personal
 # email; appears in origin-URL handling.
 *	^git@github\.com$

@@ -31,6 +31,10 @@ export const MAX_SEARCH_INGREDIENTS = 20
 // is a 400, not a silent reinterpretation.
 export const MAX_SEARCH_LIMIT = 100
 export const DEFAULT_SEARCH_LIMIT = 100
+// L9: offset was unbounded — a huge offset is a deep-scan paging
+// request (SQLite walks and discards every skipped row). Cap it far
+// above any real index size a hub serves; past it is a 400.
+export const MAX_SEARCH_OFFSET = 100_000
 
 function parseSearchPage(url) {
   const limitRaw = url.searchParams.get('limit')
@@ -40,8 +44,8 @@ function parseSearchPage(url) {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) {
     return { error: `limit must be an integer between 1 and ${MAX_SEARCH_LIMIT}` }
   }
-  if (!Number.isInteger(offset) || offset < 0) {
-    return { error: 'offset must be a non-negative integer' }
+  if (!Number.isInteger(offset) || offset < 0 || offset > MAX_SEARCH_OFFSET) {
+    return { error: `offset must be an integer between 0 and ${MAX_SEARCH_OFFSET}` }
   }
   return { limit, offset }
 }
@@ -49,36 +53,71 @@ function parseSearchPage(url) {
 // N-L2: the rate-limiter `windows` Map used to grow without bound —
 // one entry per source IP, never deleted (unbounded under IP rotation,
 // e.g. IPv6 cycling). Prune expired windows once the map gets large;
-// the prune itself is throttled to once per window so a flood of
-// distinct IPs cannot turn every check into a full-map scan. Entries
-// inside their window are never pruned, so live counting is
-// unaffected; the bound is ~one window's worth of distinct IPs.
-export const MAX_RATE_LIMIT_WINDOWS = 1000
-export function createRateLimiter({ windowMs, maxRequests } = DEFAULT_RATE_LIMIT) {
+// the prune itself is throttled so a flood of distinct IPs cannot turn
+// every check into a full-map scan. Entries inside their window are
+// never pruned, so live counting is unaffected.
+//
+// M5 (2026-12-31 review): that bounded steady state, not the flood
+// case — within one window every new source IP still added an entry
+// with no cap, so a spoofed/distributed flood grew memory without
+// bound for the window's duration. The map now has a HARD cap
+// (MAX_RATE_LIMIT_WINDOWS). A new IP arriving at the cap first
+// triggers a prune of expired windows; if nothing was prunable it is
+// NOT inserted — it shares one overflow bucket instead, so aggregate
+// flood traffic past maxRequests in the window is rejected (429)
+// while already-tracked IPs keep their own exact counts. Memory is
+// bounded by the cap regardless of source-IP churn.
+export const MAX_RATE_LIMIT_WINDOWS = 10_000
+const RATE_LIMIT_PRUNE_THRESHOLD = 1000
+export function createRateLimiter(
+  { windowMs, maxRequests } = DEFAULT_RATE_LIMIT,
+  { maxWindows = MAX_RATE_LIMIT_WINDOWS } = {},
+) {
   const windows = new Map() // ip -> { start, count }
+  let overflow = null // shared bucket for new IPs past the hard cap
   let lastPruneAt = 0
   function prune(now = Date.now()) {
     for (const [ip, w] of windows) {
       if (now - w.start >= windowMs) windows.delete(ip)
     }
+    if (overflow && now - overflow.start >= windowMs) overflow = null
     lastPruneAt = now
     return windows.size
   }
   return {
     check(ip) {
       const now = Date.now()
-      if (windows.size >= MAX_RATE_LIMIT_WINDOWS && now - lastPruneAt >= windowMs) {
+      if (windows.size >= RATE_LIMIT_PRUNE_THRESHOLD && now - lastPruneAt >= windowMs) {
         prune(now)
       }
       const w = windows.get(ip)
-      if (!w || now - w.start >= windowMs) {
-        windows.set(ip, { start: now, count: 1 })
+      if (w && now - w.start < windowMs) {
+        if (w.count >= maxRequests) {
+          return { allowed: false, retryAfterMs: windowMs - (now - w.start) }
+        }
+        w.count++
         return { allowed: true, retryAfterMs: 0 }
       }
-      if (w.count >= maxRequests) {
-        return { allowed: false, retryAfterMs: windowMs - (now - w.start) }
+      // New or expired IP. An expired entry reuses its slot; a new IP
+      // needs a free slot under the hard cap.
+      if (!w && windows.size >= maxWindows) {
+        // At the cap: prune expired windows (throttled to once a
+        // second so the flood cannot force a full scan per request),
+        // then re-check before falling back to the overflow bucket.
+        if (now - lastPruneAt >= 1000) prune(now)
+        if (windows.size >= maxWindows) {
+          if (!overflow || now - overflow.start >= windowMs) {
+            overflow = { start: now, count: 1 }
+            return { allowed: true, retryAfterMs: 0 }
+          }
+          if (overflow.count >= maxRequests) {
+            return { allowed: false, retryAfterMs: windowMs - (now - overflow.start) }
+          }
+          overflow.count++
+          return { allowed: true, retryAfterMs: 0 }
+        }
       }
-      w.count++
+      windows.set(ip, { start: now, count: 1 })
       return { allowed: true, retryAfterMs: 0 }
     },
     prune,
@@ -97,6 +136,19 @@ const CORS_HEADERS = {
   'access-control-allow-methods': 'GET, OPTIONS',
   'access-control-allow-headers': 'content-type, authorization',
   'access-control-max-age': '86400',
+}
+
+// L9: malformed percent-encoding in a path segment is a client
+// error (400), not a 500. decodeURIComponent throws URIError on
+// sequences like %E0%A4%A; every route that decodes a segment goes
+// through here and answers 400 instead of the catch-all 500.
+function decodeSegment(res, segment) {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    sendJson(res, 400, { error: 'malformed percent-encoding in path' })
+    return null
+  }
 }
 
 function sendJson(res, status, obj) {
@@ -204,8 +256,10 @@ export function createAppView({
       if (req.method === 'GET' && path.startsWith('/media/')) {
         const parts = path.split('/').filter(Boolean) // ['media', did, cid]
         if (parts.length === 3 && media) {
-          const did = decodeURIComponent(parts[1])
-          const cid = decodeURIComponent(parts[2])
+          const did = decodeSegment(res, parts[1])
+          if (did === null) return
+          const cid = decodeSegment(res, parts[2])
+          if (cid === null) return
           // M12 (media gating): only serve a blob an indexed recipe of
           // this DID actually references. Without this the cache was an
           // open blob-fetch oracle for any (did, cid) the caller named.
@@ -264,15 +318,18 @@ export function createAppView({
       if (req.method === 'GET' && path.startsWith('/recipe/')) {
         const parts = path.split('/').filter(Boolean) // ['recipe', did, rkey]
         if (parts.length === 3) {
-          const did = decodeURIComponent(parts[1])
-          const rkey = decodeURIComponent(parts[2])
+          const did = decodeSegment(res, parts[1])
+          if (did === null) return
+          const rkey = decodeSegment(res, parts[2])
+          if (rkey === null) return
           const recipe = index.getRecipe(did, rkey)
           if (recipe && isVerifiedRow(recipe)) return sendJson(res, 200, recipe)
         }
         return sendJson(res, 404, { error: 'recipe not found' })
       }
       if (req.method === 'GET' && path.startsWith('/author/')) {
-        const did = decodeURIComponent(path.slice('/author/'.length))
+        const did = decodeSegment(res, path.slice('/author/'.length))
+        if (did === null) return
         if (!did) return sendJson(res, 404, { error: 'author not found' })
         // N-L3: the verified-only filter runs in SQL (not as a
         // post-filter after LIMIT 100) so a page never comes back short
@@ -291,16 +348,25 @@ export function createAppView({
     }
   })
 
+  // L9: explicit server timeouts. Node's defaults leave headers/body
+  // trickle and idle keep-alive sockets effectively unbounded for a
+  // public read API: a slow-loris client could pin connections
+  // forever. These are far above any legitimate AppView read.
+  server.headersTimeout = 10_000
+  server.requestTimeout = 30_000
+  server.keepAliveTimeout = 5_000
+  server.timeout = 30_000
+
   return {
     index,
     ingestor,
     media,
     server,
     stats: ingestor.stats,
-    listen(port) {
+    listen(port, host) {
       return new Promise((resolve, reject) => {
         server.once('error', reject)
-        server.listen(port, () => {
+        server.listen(port, host, () => {
           server.removeListener('error', reject)
           resolve(server.address())
         })
@@ -308,7 +374,14 @@ export function createAppView({
     },
     async close() {
       ingestor.close()
-      await new Promise((resolve) => server.close(() => resolve()))
+      // L9: server.close() waits for keep-alive sockets to drain on
+      // their own — an idle client could hang shutdown indefinitely.
+      // Close idle connections explicitly (Node >= 18.2); in-flight
+      // requests still finish.
+      await new Promise((resolve) => {
+        server.close(() => resolve())
+        server.closeIdleConnections?.()
+      })
       index.close()
     },
   }

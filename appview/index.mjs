@@ -3,6 +3,8 @@
  *
  * Env:
  *   APPVIEW_PORT  listen port            (default 3210)
+ *   APPVIEW_HOST  listen address         (default: all interfaces;
+ *                 the hub passes bindHost here when configured)
  *   APPVIEW_DB    SQLite index path      (default ./appview.db)
  *   APPVIEW_MEDIA media cache dir        (default: <db dir>/media)
  *   PDS_URL       local PDS base URL     (default http://localhost:2583)
@@ -20,6 +22,10 @@
 import { createAppView } from './server.mjs'
 
 const port = Number(process.env.APPVIEW_PORT ?? 3210)
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  console.error(`[appview] APPVIEW_PORT is not a valid port: ${process.env.APPVIEW_PORT} — refusing to start.`)
+  process.exit(1)
+}
 const app = createAppView({
   dbPath: process.env.APPVIEW_DB ?? './appview.db',
   pdsUrl: process.env.PDS_URL ?? 'http://localhost:2583',
@@ -28,8 +34,8 @@ const app = createAppView({
   firehoseCursorPath: process.env.APPVIEW_FIREHOSE_CURSOR || undefined,
 })
 
-await app.listen(port)
-console.info(`[appview] listening on :${port} (db=${process.env.APPVIEW_DB ?? './appview.db'})`)
+await app.listen(port, process.env.APPVIEW_HOST || undefined)
+console.info(`[appview] listening on ${process.env.APPVIEW_HOST ?? '*'}:${port} (db=${process.env.APPVIEW_DB ?? './appview.db'})`)
 
 // Startup reconcile (S2): re-verify every DID already in the index, so
 // pre-C2 rows with NULL signature fields are backfilled (or swept, when

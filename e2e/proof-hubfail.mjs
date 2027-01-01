@@ -144,21 +144,103 @@ function tcpConnectable(port) {
 // (pairing + shelf sync + failover); it does not use the hub testnet
 // accounts (proof-public already passed) and the stages after it do
 // not use the testnet either.
-function hubSignalingHealthy(port) {
+// L10 (2026-12-31 review): the health probe used curl -sk (no cert
+// verification). The rig hub cert is self-signed with SAN
+// IP:10.0.2.2 (the emulator's view of the host), so verification
+// needs the hub's own cert as the CA bundle plus --resolve pinning
+// that SAN name to loopback — the connection stays on 127.0.0.1
+// while curl verifies the cert chain AND the SAN. The cert path
+// comes from the hub's own config (tls.certDir / tls.cert, else the
+// minted data/tls/server.crt). Only when no cert file can be found
+// does the probe fall back to -k on loopback, loudly: a health
+// probe that cannot verify is still better than none, but it must
+// not be silent about it.
+function hubCertPath(hubDir) {
   try {
-    const out = execFileSync('curl', ['-sk', '--max-time', '5', `https://127.0.0.1:${port}/health`], {
-      encoding: 'utf8',
-      timeout: 10000,
-    }).trim()
-    return JSON.parse(out)?.ok === true
+    const conf = JSON.parse(fs.readFileSync(path.join(hubDir, 'hub.conf.json'), 'utf8'))
+    const rel = (p) => (path.isAbsolute(p) ? p : path.resolve(hubDir, p))
+    if (conf.tls?.certDir) return path.join(rel(conf.tls.certDir), 'server.crt')
+    if (conf.tls?.cert) return rel(conf.tls.cert)
+    const dataDir = conf.dataDir ? rel(conf.dataDir) : path.join(hubDir, 'data')
+    return path.join(dataDir, 'tls', 'server.crt')
   } catch {
-    return false
+    return null
   }
+}
+
+let warnedUnverifiedProbe = false
+function curlHealthVerified(port, certPath) {
+  const attempts = []
+  if (certPath && fs.existsSync(certPath)) {
+    // SAN names the rig certs carry, in order: the emulator alias,
+    // then loopback names for a hub minted with the default SAN.
+    for (const host of ['10.0.2.2', 'localhost', '127.0.0.1']) {
+      attempts.push([
+        '-s', '--cacert', certPath,
+        '--resolve', `${host}:${port}:127.0.0.1`,
+        '--max-time', '5', `https://${host}:${port}/health`,
+      ])
+    }
+  } else if (!warnedUnverifiedProbe) {
+    warnedUnverifiedProbe = true
+    console.log(
+      `pairing: WARNING: no hub cert found for verified health probe on :${port} — ` +
+        'falling back to unverified loopback curl -k (health only, 127.0.0.1)',
+    )
+  }
+  attempts.push(['-sk', '--max-time', '5', `https://127.0.0.1:${port}/health`])
+  for (const args of attempts) {
+    try {
+      const out = execFileSync('curl', args, { encoding: 'utf8', timeout: 10000 }).trim()
+      if (JSON.parse(out)?.ok === true) return out
+    } catch {
+      /* try the next shape */
+    }
+  }
+  return null
+}
+
+function hubSignalingHealthy(port, hubDir) {
+  return curlHealthVerified(port, hubDir ? hubCertPath(hubDir) : null) !== null
+}
+
+// M1 (2026-12-31 review): the TURN emulator-subnet carve-out no
+// longer ships enabled in every hub — it is config-gated
+// (turn.allowEmulatorSubnet, default off) so a production hub denies
+// all of 10/8. These two hubs ARE the emulator rig (this proof
+// already stops/starts them and reads their generated TURN
+// passwords), so the proof explicitly enables the carve-out in
+// their own hub.conf.json before pairing, restarting a hub whose
+// config changed so its coturn picks the split deny list up. A
+// fleet reinstall that resets hub.conf.json from the example
+// (carve-out off) therefore self-heals here instead of silently
+// losing emulator-to-emulator relay.
+function ensureRigTurnCarveOut(hub, dir) {
+  const confPath = path.join(dir, 'hub.conf.json')
+  let conf
+  try {
+    conf = JSON.parse(fs.readFileSync(confPath, 'utf8'))
+  } catch (e) {
+    throw new Error(`${hub.name}: cannot read ${confPath}: ${e.message}`, { cause: e })
+  }
+  if (conf.turn?.allowEmulatorSubnet === true) return false
+  conf.turn = { ...(conf.turn ?? {}), allowEmulatorSubnet: true }
+  fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + '\n')
+  console.log(
+    `pairing: ${hub.name} rig config: enabled turn.allowEmulatorSubnet (M1 carve-out is ` +
+      'opt-in per hub; production hubs leave it off) — restarting the hub to apply it',
+  )
+  hubCtl(dir, 'stop')
+  hubCtl(dir, 'start')
+  return true
 }
 
 async function ensureHubSignaling() {
   for (const [hub, dir] of [[HUB_A, HUB_A_DIR], [HUB_B, HUB_B_DIR]]) {
-    if (hubSignalingHealthy(hub.signalingPort)) {
+    // M1: rig hubs explicitly opt into the TURN emulator carve-out
+    // (restarts the hub if the config had to change).
+    ensureRigTurnCarveOut(hub, dir)
+    if (hubSignalingHealthy(hub.signalingPort, dir)) {
       console.log(`pairing: ${hub.name} signaling healthy (:${hub.signalingPort})`)
       continue
     }
@@ -169,7 +251,7 @@ async function ensureHubSignaling() {
     let ok = false
     while (Date.now() - t0 < 60_000) {
       await sleep(2000)
-      if (hubSignalingHealthy(hub.signalingPort)) {
+      if (hubSignalingHealthy(hub.signalingPort, dir)) {
         ok = true
         break
       }
@@ -598,10 +680,10 @@ async function ensurePairingStarted(driver) {
 // can see so the next failure is attributable without a manual run —
 // panel error/status, join button state, whether the y-webrtc chunk
 // ever loaded (JS asset basenames + any webrtc/yjs match), and the
-// signaling server's live connection count via /health (hub A's
-// host-side signaling port; curl -k, the same probe the diagnostic
-// used). Best-effort only: every probe is guarded, nothing here can
-// fail the proof.
+// signaling server's live connection count via /health (the fleet
+// signaling port, verified against the fixture cert — L10).
+// Best-effort only: every probe is guarded, nothing here can fail
+// the proof.
 async function captureJoinDiagnostics(driver) {
   let guest
   try {
@@ -622,12 +704,11 @@ async function captureJoinDiagnostics(driver) {
   } catch (e) {
     guest = JSON.stringify({ guestProbeFailed: String(e.message ?? e) })
   }
-  let signaling
-  try {
-    signaling = execFileSync('curl', ['-sk', '--max-time', '5', 'https://127.0.0.1:4444/health'], { encoding: 'utf8' }).trim()
-  } catch {
-    signaling = 'curl-failed'
-  }
+  const signaling =
+    curlHealthVerified(
+      4444,
+      path.join(LT_ROOT, 'tools/android-emu/fixture-certs/server.crt'),
+    ) ?? 'curl-failed'
   console.log('pairing: guest join timed out — guest=' + guest + ' signaling=' + signaling)
 }
 

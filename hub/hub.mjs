@@ -25,9 +25,31 @@ import https from 'node:https'
 import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildTurnConfigLines } from './turn-config.mjs'
 
 const HUB_DIR = path.dirname(fileURLToPath(import.meta.url))
 const BUNDLE_ROOT = HUB_DIR
+
+// Minor (2026-12-31 functionality review): running hub.mjs straight
+// from a repo checkout (hub/hub.mjs, signaling/ one level up) used
+// to exit 2 cryptically — config-not-found first, missing child
+// entries second, neither naming the real problem. Detect the repo
+// layout before anything else and say what to do instead. The
+// packaged bundle has signaling/ BESIDE hub.mjs, so this never
+// fires on a real install.
+if (
+  !fs.existsSync(path.join(BUNDLE_ROOT, 'signaling', 'server.mjs')) &&
+  fs.existsSync(path.join(BUNDLE_ROOT, '..', 'signaling', 'server.mjs'))
+) {
+  console.error(
+    '[hub] cannot start: this looks like a repo checkout. hub.mjs expects the ' +
+      'PACKAGED bundle layout (signaling/, appview/, services/ and app/ beside ' +
+      'hub.mjs), not the repo layout (hub/hub.mjs with signaling/ one level up). ' +
+      'Build the bundle with `bash hub/pack-hub.sh`, unpack the tarball, and run ' +
+      './longtable-hub from there (see hub/README.md).',
+  )
+  process.exit(2)
+}
 
 const args = process.argv.slice(2)
 const cfgIdx = args.indexOf('--config')
@@ -64,6 +86,27 @@ const plcPort = cfg.pds?.plcPort ?? 2582
 const pdsPort = cfg.pds?.pdsPort ?? 2583
 const tlsCfg = cfg.tls ?? {}
 const tlsProxies = tlsCfg.proxies ?? null
+// M1: the TURN emulator-subnet carve-out is opt-in per hub config and
+// OFF unless the config says exactly true (see turn-config.mjs). A
+// production hub denies all of 10/8; only a dev/CI rig hub enables it.
+const turnAllowEmulatorSubnet = turnCfg.allowEmulatorSubnet === true
+// Minor (2026-12-31 functionality review): hub children bind ALL
+// interfaces by default, even when publicHost is localhost — expected
+// for a hub (clients are on other devices), but it must not surprise
+// an operator running one on a laptop. `bindHost` optionally pins the
+// web/signaling/AppView/TURN listeners to one address; the managed
+// PDS/PLC and the TLS proxies still bind all interfaces (their
+// servers take no bind option here), so bindHost is a reduction, not
+// a loopback-only guarantee — firewall the ports for that. Startup
+// warns whenever publicHost is loopback but listeners are not.
+const bindHost = typeof cfg.bindHost === 'string' && cfg.bindHost ? cfg.bindHost : null
+const bindHostHasControl =
+  bindHost !== null &&
+  [...bindHost].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)
+if (bindHostHasControl) {
+  console.error('[hub] bindHost contains a newline or control character — refusing to start. Fix hub.conf.json.')
+  process.exit(2)
+}
 
 // ---------------------------------------------------------------- TLS ----
 // Signaling is always wss: if the operator provided no certificate, mint a
@@ -126,6 +169,9 @@ function ensureTls() {
   }
   return { cert, key, certDir: dir }
 }
+// Fail fast on a wrong layout BEFORE minting a TLS cert into the data
+// dir: a repo-layout run should be a clear error with no side effects.
+checkChildEntries()
 const tls = ensureTls()
 
 // ------------------------------------------------------------- children ----
@@ -263,47 +309,38 @@ function checkChildEntries() {
   ]
   const missing = entries.filter(([, file]) => !fs.existsSync(file))
   if (missing.length > 0) {
+    // Minor (2026-12-31 functionality review): running hub.mjs from a
+    // repo checkout (hub/hub.mjs, with signaling/ as a sibling of hub/
+    // rather than inside the bundle) used to exit 2 with only the
+    // missing paths — cryptic unless you already knew the packaged
+    // layout. Name it: this file expects the packaged bundle layout
+    // (signaling/, appview/, services/, app/ beside hub.mjs).
+    const looksLikeRepoLayout = fs.existsSync(
+      path.join(BUNDLE_ROOT, '..', 'signaling', 'server.mjs'),
+    )
     console.error(
       '[hub] cannot start: missing child entry point(s):\n' +
         missing.map(([id, file]) => `  ${id}: ${file}`).join('\n') +
-        '\nCheck the install (re-pack + reinstall the hub) or the config.',
+        (looksLikeRepoLayout
+          ? '\nThis looks like a repo checkout: hub.mjs expects the PACKAGED bundle layout ' +
+            '(signaling/, appview/, services/ and app/ beside hub.mjs), not the repo layout ' +
+            '(hub/hub.mjs with signaling/ one level up). Build the bundle with ' +
+            '`bash hub/pack-hub.sh`, unpack the tarball, and run ./longtable-hub from there ' +
+            '(see hub/README.md).'
+          : '\nCheck the install (re-pack + reinstall the hub) or the config.'),
     )
     process.exit(2)
   }
 }
 
 // ---------------------------------------------------------------- TURN ----
-// Peer ranges a hub TURN relay must never reach: "this network", RFC1918,
-// CGNAT, link-local, multicast, and the v6 equivalents. TURN credentials
-// are shared with every client of the hub BY DESIGN, so the relay itself
-// must refuse to proxy toward the operator's LAN or the hub host —
-// otherwise anyone with the (effectively public) credential can allocate
-// relays to internal addresses. coturn's denied-peer-ip takes address
-// RANGES (lo-hi), not CIDRs, hence the spelled-out bounds.
-// Q20 carve-out (2026-11-29): exactly the emulator subnet (10.0.2/24)
-// is NOT denied, so the relay can proxy emulator-to-emulator in CI.
-// The 10/8 range is split around it; every other address in 10/8 stays
-// denied, and the LAN stays denied. An allowed-peer-ip line alone cannot
-// express this: denied wins over allowed in coturn, so the denied range
-// itself must be split.
-const DENIED_PEER_RANGES = [
-  '0.0.0.0-0.255.255.255', // 0.0.0.0/8
-  '10.0.0.0-10.0.1.255', // 10/8 below the emulator-subnet carve-out
-  '10.0.3.0-10.255.255.255', // 10/8 above the carve-out
-  '100.64.0.0-100.127.255.255', // 100.64.0.0/10 (CGNAT)
-  '127.0.0.0-127.255.255.255', // 127.0.0.0/8 (loopback)
-  '169.254.0.0-169.254.255.255', // 169.254.0.0/16 (link-local)
-  '172.16.0.0-172.31.255.255', // 172.16.0.0/12
-  '192.168.0.0-192.168.255.255', // 192.168.0.0/16
-  '224.0.0.0-239.255.255.255', // 224.0.0.0/4 (multicast)
-  '192.0.0.0-192.0.0.255', // 192.0.0.0/24 (IETF protocol assignments)
-  '198.18.0.0-198.19.255.255', // 198.18.0.0/15 (benchmarking)
-  '240.0.0.0-255.255.255.255', // 240.0.0.0/4 (reserved; includes 255.255.255.255/32)
-  '::1', // v6 loopback
-  'ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', // ff00::/8 (v6 multicast)
-  'fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', // fc00::/7 (ULA)
-  'fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff', // fe80::/10 (link-local)
-]
+// The deny-list, quotas and turnserver.conf generation live in
+// turn-config.mjs (unit-tested there). M1: the emulator-subnet
+// carve-out is OFF unless this hub's config sets
+// turn.allowEmulatorSubnet=true — a production hub denies all of
+// 10/8, so the shared TURN credential can never relay into a LAN
+// numbered inside the emulator /24. Only a dev/CI rig hub opts in.
+
 // Passwords that mean "not set": the pre-hardening shipped default and
 // the example config's placeholder. Either one surviving into a real
 // config would leave the relay effectively open, so both are treated as
@@ -330,42 +367,28 @@ function resolveTurnPassword() {
 }
 const turnPassword = turnEnabled ? resolveTurnPassword() : null
 
-// M10 — TURN quotas/caps. The relay credential is shared with every
-// client of the hub by design, so the relay itself is capped: at most
-// 100 concurrent allocations in total (total-quota; user-quota matches
-// it because the hub has exactly one TURN user), 1 MiB/s per session
-// (max-bps, bytes/s) and 50 MiB/s of relay capacity overall
-// (bps-capacity, bytes/s). A single abusive client can still burn its
-// own share, but it cannot take the relay — or the host's uplink —
-// without bound. Rotation: delete data/turn-password.txt (or set a new
-// turn.password) and restart the hub; clients must update their hub
-// entry to the new credential (see README "Rotating the TURN password").
-const TURN_TOTAL_QUOTA = 100
-const TURN_USER_QUOTA = 100
-const TURN_MAX_BPS = 1024 * 1024
-const TURN_BPS_CAPACITY = 50 * 1024 * 1024
-
 function writeTurnConfig() {
-  const lines = [
-    `listening-port=${turnPort}`,
-    `realm=${turnCfg.realm ?? 'longtable'}`,
-    `user=${turnCfg.username ?? 'longtable'}:${turnPassword}`,
-    'lt-cred-mech',
-    'fingerprint',
-    // No 'no-loopback-peers' line: coturn 4.6.1's config parser rejects
-    // it ("Bad configuration format", verified against the real binary);
-    // loopback is covered by the 127.0.0.0/8 and ::1 denied ranges.
-    ...DENIED_PEER_RANGES.map((r) => `denied-peer-ip=${r}`),
-    // M10 quotas/caps (see TURN_* above).
-    `total-quota=${TURN_TOTAL_QUOTA}`,
-    `user-quota=${TURN_USER_QUOTA}`,
-    `max-bps=${TURN_MAX_BPS}`,
-    `bps-capacity=${TURN_BPS_CAPACITY}`,
-    `log-file=${path.join(DATA_DIR, 'turn.log')}`,
-    'simple-log',
-  ]
-  if (turnCfg.externalIp) lines.push(`external-ip=${turnCfg.externalIp}`)
-  if (turnCfg.relayIp) lines.push(`relay-ip=${turnCfg.relayIp}`)
+  // L10: buildTurnConfigLines rejects newline/control characters in
+  // every interpolated config value — a stray newline in hub.conf.json
+  // is a loud startup error here, never a silently rewritten coturn
+  // config.
+  let lines
+  try {
+    lines = buildTurnConfigLines({
+      port: turnPort,
+      realm: turnCfg.realm ?? 'longtable',
+      username: turnCfg.username ?? 'longtable',
+      password: turnPassword,
+      allowEmulatorSubnet: turnAllowEmulatorSubnet,
+      externalIp: turnCfg.externalIp ?? null,
+      relayIp: turnCfg.relayIp ?? null,
+      listeningIp: bindHost,
+      logFile: path.join(DATA_DIR, 'turn.log'),
+    })
+  } catch (err) {
+    console.error(`[hub] ${err?.message ?? err}`)
+    process.exit(2)
+  }
   const file = path.join(DATA_DIR, 'turnserver.conf')
   // L18: the config embeds the plaintext TURN credential, so it is
   // written 0600 via tmp+rename — never 0644 (the old default mode).
@@ -389,6 +412,29 @@ function turnserverAvailable() {
 
 // -------------------------------------------------------------- startup ----
 console.info(`[hub] starting "${name}" — data dir ${DATA_DIR}`)
+if (turnEnabled && turnAllowEmulatorSubnet) {
+  console.warn(
+    '[hub] WARNING: turn.allowEmulatorSubnet is ON — the TURN relay may proxy toward the ' +
+      'emulator subnet (10.0.2/24). That is a dev/CI rig setting; a production hub must ' +
+      'leave it off so the shared TURN credential cannot relay into a LAN numbered there.',
+  )
+}
+{
+  const loopbackPublic = ['localhost', '127.0.0.1', '::1'].includes(publicHost)
+  if (loopbackPublic && !bindHost) {
+    console.warn(
+      `[hub] WARNING: publicHost is ${publicHost} but hub children bind ALL interfaces ` +
+        '(web/signaling/AppView/TURN/PDS/PLC/TLS proxies) — this hub is reachable from the ' +
+        'LAN, not only loopback. Set "bindHost" in hub.conf.json to pin web/signaling/' +
+        'AppView/TURN to one address and firewall the rest (see README "Network exposure").',
+    )
+  } else if (bindHost) {
+    console.info(
+      `[hub] bindHost=${bindHost}: web/signaling/AppView/TURN listen there only; the managed ` +
+        'PDS/PLC and TLS proxies still bind all interfaces (see README "Network exposure").',
+    )
+  }
+}
 
 // M15: web.tls opts the static host into HTTPS with the hub's own
 // certificate (same cert as signaling). Default is plain HTTP — the
@@ -401,12 +447,11 @@ const webTlsEnv =
 // Blocker #14: the web child serves the hub health endpoint (/healthz)
 // from the supervisor's status file — it needs the path, not a guess.
 const hubStatusFile = path.join(DATA_DIR, 'hub-status.json')
-checkChildEntries()
 startChild('web', process.execPath, [path.join(HUB_DIR, 'web-server.mjs')], {
-  env: { WEB_PORT: String(webPort), WEB_ROOT: webRoot, HUB_STATUS_FILE: hubStatusFile, ...webTlsEnv },
+  env: { WEB_PORT: String(webPort), WEB_ROOT: webRoot, HUB_STATUS_FILE: hubStatusFile, ...(bindHost ? { WEB_HOST: bindHost } : {}), ...webTlsEnv },
 })
 startChild('signaling', process.execPath, [path.join(BUNDLE_ROOT, 'signaling', 'server.mjs')], {
-  env: { PORT: String(signalingPort), TLS_CERT: tls.cert, TLS_KEY: tls.key },
+  env: { PORT: String(signalingPort), TLS_CERT: tls.cert, TLS_KEY: tls.key, ...(bindHost ? { HOST: bindHost } : {}) },
 })
 // Blocker #14: whether the TURN child actually started decides
 // whether the readiness gate below waits for it — a missing
@@ -431,6 +476,7 @@ startChild('appview', process.execPath, [path.join(BUNDLE_ROOT, 'appview', 'inde
   cwd: path.join(BUNDLE_ROOT, 'appview'),
   env: {
     APPVIEW_PORT: String(appviewPort),
+    ...(bindHost ? { APPVIEW_HOST: bindHost } : {}),
     APPVIEW_DB: path.join(DATA_DIR, 'appview.db'),
     APPVIEW_MEDIA: path.join(DATA_DIR, 'media'),
     PDS_URL: pdsEnabled ? `http://localhost:${pdsPort}` : (cfg.appview?.pdsUrl ?? `http://localhost:${pdsPort}`),
@@ -561,6 +607,7 @@ console.info(
     `  TURN:      ${status.endpoints.turn ?? '(disabled)'}\n` +
     `  AppView:   ${status.endpoints.appviewTls ?? status.endpoints.appview}\n` +
     `  PDS:       ${status.endpoints.pdsTls ?? status.endpoints.pds ?? '(external)'}\n` +
+    `  PLC:       ${status.endpoints.plc ?? '(external — use the PLC your PDS registers with)'}\n` +
     `  Web app:   ${status.endpoints.web}\n`,
 )
 

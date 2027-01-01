@@ -19,6 +19,7 @@ import {
   legacyMatchHash,
   listHubs,
   migrateLegacyDefaultHub,
+  parseHubInviteLink,
   removeHub,
   setActiveHub,
   updateHub,
@@ -402,5 +403,57 @@ describe('hub registry', () => {
     expect(kv.map.get('longtable:shares')).toBe('[{"recipeId":"r1"}]')
     expect(kv.map.get('longtable:friends')).toBe('[{"did":"did:key:zX"}]')
     expect(kv.map.get('longtable:identity')).toBe('{"did":"did:key:zMe"}')
+  })
+})
+
+// F6 (2026-12-31 review): hub config carries a PLC URL so Discover
+// resolves hub-local authors locally first.
+describe('F6: hub PLC URL', () => {
+  it('default hub carries the dev rig PLC beside its PDS', () => {
+    expect(DEFAULT_HUB.plcUrl).toBe('http://localhost:2582')
+  })
+
+  it('invite link plc param round-trips; absent stays absent', () => {
+    const withPlc = parseHubInviteLink(
+      'longtable://hub?name=H&signaling=wss://hub.example:4444' +
+        '&appview=https://hub.example:3211&pds=https://hub.example:2584' +
+        '&plc=https://hub.example:2582',
+    )
+    expect(withPlc.plcUrl).toBe('https://hub.example:2582')
+    const without = parseHubInviteLink(
+      'longtable://hub?name=H&signaling=wss://hub.example:4444' +
+        '&appview=https://hub.example:3211&pds=https://hub.example:2584',
+    )
+    expect(without.plcUrl).toBeUndefined()
+  })
+
+  it('addHub validates the PLC URL like other endpoints', () => {
+    const kv = memKv()
+    expect(() =>
+      addHub(
+        {
+          name: 'Bad PLC',
+          signalingUrl: 'wss://hub.example:4444',
+          appviewUrl: 'https://hub.example:3211',
+          pdsUrl: 'https://hub.example:2584',
+          plcUrl: 'http://hub.example:2582',
+        },
+        kv,
+      ),
+    ).toThrow()
+    const ok = addHub(
+      {
+        name: 'Good PLC',
+        signalingUrl: 'wss://hub.example:4444',
+        appviewUrl: 'https://hub.example:3211',
+        pdsUrl: 'https://hub.example:2584',
+        plcUrl: 'https://hub.example:2582',
+      },
+      kv,
+    )
+    expect(ok.plcUrl).toBe('https://hub.example:2582')
+    expect(listHubs(kv).find((h) => h.id === ok.id)?.plcUrl).toBe(
+      'https://hub.example:2582',
+    )
   })
 })
