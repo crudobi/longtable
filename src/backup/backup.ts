@@ -816,7 +816,15 @@ export async function validateBackupPlaintext(plain: unknown): Promise<BackupPla
     for (const [localId, prov] of Object.entries(plain.provenance)) {
       if (
         !isRecord(prov) ||
-        !isNonEmptyString(prov.ownerDid) ||
+        // L8: ownerDid is empty exactly when ownerClaim is 'unknown'
+        // (v1 share join); every other entry must name an owner.
+        !(prov.ownerClaim === 'unknown'
+          ? prov.ownerDid === ''
+          : isNonEmptyString(prov.ownerDid)) ||
+        (prov.ownerClaim !== undefined &&
+          prov.ownerClaim !== 'verified' &&
+          prov.ownerClaim !== 'claimed' &&
+          prov.ownerClaim !== 'unknown') ||
         typeof prov.ownerName !== 'string' ||
         !isNonEmptyString(prov.recipeId) ||
         !isNonEmptyString(prov.receivedAt)

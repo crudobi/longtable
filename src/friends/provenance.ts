@@ -13,11 +13,14 @@
  * The same record covers P2P (QR) guests (H5): a v2 share payload
  * names the recipe's owner DID (SharePayload.ownerDid), and joinShare
  * records it here — so a guest's copy is gated exactly like a
- * friend's. A v1 payload names nobody, so a copy joined from one
- * stays ungated until the host re-shares (minting v2) and the guest
- * re-joins. That gap is by version, not by oversight: a v1 payload
- * carries no owner to record, and refusing it outright would strand
- * every share minted before v2 existed.
+ * friend's. L8 (2026-12-31 review): that DID is unauthenticated
+ * payload data, so it is recorded as a CLAIM (ownerClaim 'claimed'),
+ * never as a verified owner; and a v1 payload, which names nobody,
+ * now records ownerClaim 'unknown' provenance instead of joining
+ * ungated — the copy is gated onward exactly like a v2 guest's,
+ * with the Join UI warning before the join. Refusing v1 outright
+ * would strand every share minted before v2; gating + warning
+ * closes the laundering path without stranding them.
  *
  * The gate lives at every wide-exposure exit, not in the UI alone:
  * publishRecipe (public), applyVisibilityFlow (public tier), and
@@ -36,8 +39,19 @@ import type { KeyValueStore } from '../identity/identity'
 export const PROVENANCE_KEY = 'longtable:received-provenance:v1'
 
 export interface ReceivedProvenance {
-  /** DID of the friend who shared the recipe. */
+  /**
+   * DID of the friend who shared the recipe. Empty only when
+   * ownerClaim is 'unknown' (a v1 share payload named nobody).
+   */
   ownerDid: string
+  /**
+   * How much the ownerDid is worth (L8): 'verified' = the DID was
+   * authenticated (friend-channel pairing hello); 'claimed' = the
+   * payload asserted it, unauthenticated (v2 QR share); 'unknown'
+   * = no owner was named (v1 QR share). Absent = recorded before
+   * L8; treat as claimed, not verified.
+   */
+  ownerClaim?: 'verified' | 'claimed' | 'unknown'
   /** Display name the owner announced, if known. */
   ownerName: string
   /** The owner's recipe id (their shareId). */
@@ -74,14 +88,20 @@ export function saveProvenance(
   kv.setItem(PROVENANCE_KEY, JSON.stringify(provenance))
 }
 
-/** Record provenance for a local copy (no-op when already recorded). */
+/**
+ * Record provenance for a local copy (no-op when already recorded,
+ * except L8 upgrade: an 'unknown' record is replaced when a later
+ * join names an owner — re-joining from a v2 code heals the v1
+ * unknown, never the reverse).
+ */
 export function recordReceivedProvenance(
   localId: string,
   prov: ReceivedProvenance,
   kv: KeyValueStore = secretKv,
 ): void {
   const all = loadProvenance(kv)
-  if (all[localId]) return
+  const existing = all[localId]
+  if (existing && !(existing.ownerClaim === 'unknown' && prov.ownerDid)) return
   all[localId] = prov
   saveProvenance(kv, all)
 }
@@ -114,6 +134,13 @@ export function clearRecipeProvenance(
 
 /** Plain-language refusal used at every wide-exposure exit (H4). */
 export function receivedRecipeRefusal(prov: ReceivedProvenance): string {
+  if (prov.ownerClaim === 'unknown') {
+    return (
+      'This recipe was shared with you by a code that did not name its ' +
+      'owner, so it is not yours to publish or share onward — only its ' +
+      'owner can make it public.'
+    )
+  }
   const who = prov.ownerName || 'a friend'
   return (
     `This recipe was shared with you by ${who}, so it is not yours to ` +

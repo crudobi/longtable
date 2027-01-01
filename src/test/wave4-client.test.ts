@@ -247,3 +247,36 @@ describe('L7: invite/hello replay', () => {
     expect((await verifyPeerHello(stripped, ctx)).ok).toBe(false)
   })
 })
+
+import { parseSharePayload, roomForRecipe } from '../p2p/share'
+
+describe('L8: share signaling validation', () => {
+  const base = {
+    v: 2,
+    room: roomForRecipe('recipe-1'),
+    recipeId: 'recipe-1',
+    title: 'Soup',
+    snapshot: undefined,
+    ownerDid: 'did:plc:hostowner',
+  }
+  it('refuses a plaintext ws:// remote signaling server from a QR code', () => {
+    expect(() =>
+      parseSharePayload(JSON.stringify({ ...base, signaling: 'ws://attacker.example:4444' })),
+    ).toThrow(/unsafe signaling/)
+    expect(() =>
+      parseSharePayload(JSON.stringify({ ...base, signaling: 'http://example.com' })),
+    ).toThrow(/unsafe signaling/)
+  })
+  it('accepts wss anywhere and ws on loopback', () => {
+    for (const signaling of [
+      'wss://hub.example:4444',
+      'ws://localhost:4444',
+      'ws://127.0.0.1:4444',
+      'ws://[::1]:4444',
+    ]) {
+      expect(parseSharePayload(JSON.stringify({ ...base, signaling })).signaling).toBe(
+        signaling,
+      )
+    }
+  })
+})

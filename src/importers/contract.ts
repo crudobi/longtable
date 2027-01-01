@@ -64,7 +64,9 @@ export interface ImporterInput {
  * — never stored by validation.
  */
 export interface ImportProvenance {
+  /** Empty only when ownerClaim is 'unknown' (L8). */
   ownerDid: string
+  ownerClaim?: 'verified' | 'claimed' | 'unknown'
   ownerName?: string
   recipeId?: string
 }

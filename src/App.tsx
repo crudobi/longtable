@@ -930,6 +930,7 @@ export default function App() {
         if (!k.prov || ids[j] === undefined) return
         recordReceivedProvenance(ids[j], {
           ownerDid: k.prov.ownerDid,
+          ...(k.prov.ownerClaim ? { ownerClaim: k.prov.ownerClaim } : {}),
           ownerName: k.prov.ownerName ?? '',
           recipeId: k.prov.recipeId ?? k.sourceId ?? '',
           receivedAt: new Date().toISOString(),

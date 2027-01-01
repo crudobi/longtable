@@ -109,19 +109,29 @@ function mapOne(raw: unknown, index: number): ImportedRecipe {
   // Anything but a well-formed 'received' marker is not provenance.
   let provenance: ImportedRecipe['provenance']
   if (o.provenance === 'received') {
-    if (typeof o.ownerDid !== 'string' || !o.ownerDid.startsWith('did:key:z')) {
+    // L8: a received copy whose owner is unknown (joined from a v1
+    // share code) exports with ownerClaim 'unknown' and no DID; it
+    // re-imports gated, exactly as it was. Any other received copy
+    // must name a did:key owner.
+    if (o.ownerClaim === 'unknown') {
+      provenance = { ownerDid: '', ownerClaim: 'unknown' }
+    } else if (typeof o.ownerDid !== 'string' || !o.ownerDid.startsWith('did:key:z')) {
       throw new ImporterError(
         `Longtable JSON, recipe ${index + 1}: a received recipe must name its owner's DID.`,
       )
-    }
-    provenance = {
-      ownerDid: o.ownerDid,
-      ...(typeof o.ownerName === 'string' && o.ownerName.trim()
-        ? { ownerName: o.ownerName }
-        : {}),
-      ...(typeof o.ownerRecipeId === 'string' && o.ownerRecipeId.trim()
-        ? { recipeId: o.ownerRecipeId }
-        : {}),
+    } else {
+      provenance = {
+        ownerDid: o.ownerDid,
+        ...(o.ownerClaim === 'claimed' || o.ownerClaim === 'verified'
+          ? { ownerClaim: o.ownerClaim }
+          : {}),
+        ...(typeof o.ownerName === 'string' && o.ownerName.trim()
+          ? { ownerName: o.ownerName }
+          : {}),
+        ...(typeof o.ownerRecipeId === 'string' && o.ownerRecipeId.trim()
+          ? { recipeId: o.ownerRecipeId }
+          : {}),
+      }
     }
   }
   // The export's own id rides through as the source id: the caller
