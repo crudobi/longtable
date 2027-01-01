@@ -895,6 +895,7 @@ describe('M2 single-use invites', () => {
 
     const expired = {
       ...invite,
+      createdAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     }
     expect(() => parseFriendInvite(JSON.stringify(expired))).toThrow(/expired/)
@@ -1292,6 +1293,7 @@ describe('runPairing invite expiry re-check (L-NEW-14)', () => {
     const invite = await createFriendInvite(alice, 'Alice', 'wss://test:4444')
     const expired = {
       ...invite,
+      createdAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     }
     await expect(

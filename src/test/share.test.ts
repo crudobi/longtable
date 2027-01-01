@@ -363,6 +363,8 @@ describe('H5 P2P provenance (v2 payload + join records it)', () => {
     await joinShare(payload, { kv })
     const prov = getRecipeProvenance(id, kv)
     expect(prov?.ownerDid).toBe('did:plc:hostowner')
+    // L8: payload-asserted, recorded as claimed — never verified.
+    expect(prov?.ownerClaim).toBe('claimed')
     expect(prov?.recipeId).toBe(id)
 
     // QR-share onward refuses at the H4 gate.
@@ -387,7 +389,7 @@ describe('H5 P2P provenance (v2 payload + join records it)', () => {
     ).rejects.toThrow(/not yours to publish or share/)
   })
 
-  it('joining a v1 copy records no provenance — it stays ungated until re-shared', async () => {
+  it('joining a v1 copy records unknown-owner provenance and gates it (L8)', async () => {
     const kv = memoryStore()
     const id = freshId()
     const snapshot = await snapshotOf(id, 'Old Share')
@@ -400,7 +402,13 @@ describe('H5 P2P provenance (v2 payload + join records it)', () => {
       snapshot,
     }
     await joinShare(payload, { kv })
-    expect(getRecipeProvenance(id, kv)).toBeNull()
+    const prov = getRecipeProvenance(id, kv)
+    expect(prov?.ownerClaim).toBe('unknown')
+    expect(prov?.ownerDid).toBe('')
+    // Gated onward exactly like a v2 guest copy.
+    await expect(
+      shareRecipe(id, 'Old Share', 'wss://test:4444', kv),
+    ).rejects.toThrow(/did not name its owner/)
     // …and re-joining the same recipe from a v2 payload heals it.
     await joinShare({ ...payload, v: 2, ownerDid: 'did:plc:hostowner' }, { kv })
     expect(getRecipeProvenance(id, kv)?.ownerDid).toBe('did:plc:hostowner')

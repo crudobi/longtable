@@ -87,3 +87,9 @@ src/test/wave5b2.test.ts	^://user:pass@$
 # matched literal, so it would trip its own scan without this
 # (same shape as the waflurgiooh self-exemption above).
 ci/privacy-allowlist	^://user:pass@$
+# Wave 4 client tests (2026-12-31 review M7/L6): synthetic RFC1918
+# fixtures proving private-host photo/did:web refusal — generic
+# reserved-range examples, not any real LAN address; test file only.
+src/test/wave4-client.test.ts	^172\.16\.0\.1$
+src/test/wave4-client.test.ts	^172\.31\.255\.254$
+src/test/wave4-client.test.ts	^192\.168\.1\.1$

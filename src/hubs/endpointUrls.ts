@@ -29,7 +29,25 @@
  * signaling URLs are peer-supplied, not user-configured, and are
  * covered by the pairing trust model instead.
  */
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '10.0.2.2'])
+/**
+ * The loopback hosts plaintext is allowed for. F2 (2026-12-31
+ * review): this list and the CSP connect-src (src/csp.ts) must name
+ * exactly the same forms — validation once accepted 127.0.0.1/::1/
+ * 10.0.2.2 while the CSP allowed only localhost, so those hubs
+ * saved and then silently never connected. A unit test pins the
+ * two together. 10.0.2.2 caveat: it is the Android emulator's
+ * host-loopback alias; on a physical LAN it could name a real host,
+ * so plaintext to it is only as safe as the user's choice to
+ * configure that endpoint (the dev rig is the intended use).
+ */
+export const LOOPBACK_PLAINTEXT_HOSTS = [
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '10.0.2.2',
+] as const
+
+const LOOPBACK_HOSTS = new Set<string>(LOOPBACK_PLAINTEXT_HOSTS)
 
 /** Hosts whose plaintext http/ws endpoints are loopback-only. */
 export function isLoopbackHost(hostname: string): boolean {
@@ -93,4 +111,41 @@ export function assertSafeWsUrl(url: string, label: string): void {
   if (!isSafeEndpointUrl(url, 'ws')) {
     throw new Error(unsafeEndpointMessage(url, label, 'ws'))
   }
+}
+
+/**
+ * Whether a hostname names a private, loopback, or link-local
+ * address (M7) — the hosts a page-chosen photo URL must not reach
+ * unless the user chose that host. Covers the
+ * RFC1918 ranges, loopback (127/8, ::1, localhost), link-local
+ * (169.254/16, fe80::/10), CGNAT (100.64/10), ULA (fc00::/7),
+ * 0/8, and mDNS-style `.local` names. A public name that RESOLVES
+ * to a private address is not detectable here (see header).
+ */
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true
+  }
+  if (host.includes(':')) {
+    // IPv6 literal (URL.hostname keeps it bracketed; stripped above).
+    if (host === '::1' || host === '::') return true
+    const first = host.split(':')[0]
+    const head = parseInt(first || '0', 16)
+    if ((head & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+    if ((head & 0xfe00) === 0xfc00) return true // fc00::/7 unique-local
+    // IPv4-mapped ::ffff:a.b.c.d — judge the embedded IPv4.
+    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
+    if (mapped) return isPrivateOrLoopbackHost(mapped[1])
+    return false
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!v4) return false
+  const [a, b] = [Number(v4[1]), Number(v4[2])]
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 169 && b === 254) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
 }

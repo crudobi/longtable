@@ -44,6 +44,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   destroyAllShareProviders,
   getShare,
+  loadShares,
+  saveShares,
   hasShareProvider,
   joinShare,
   leaveShare,
@@ -65,6 +67,7 @@ import {
   updateRecipe,
 } from '../store/recipes'
 import { HUBS_KEY } from '../hubs/hubs'
+import { secretKv } from '../secrets/secretStore'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -494,15 +497,20 @@ describe('leaveShare: join/leave round-trip (real joinShare)', () => {
 describe('leaveShare: legacy-secret upgrade surfaced at share time', () => {
   it('re-sharing a legacy (passwordless) share mints a secret and flags the upgrade; re-sharing again is stable', async () => {
     const id = freshId()
-    const snapshot = await snapshotOf(id, 'Legacy')
-    await joinShare({
-      v: 1,
-      room: roomForRecipe(id),
-      signaling: 'ws://127.0.0.1:9',
-      recipeId: id,
-      title: 'Legacy',
-      snapshot,
-    })
+    // A legacy HOST share record (passwordless, pre-auth): seeded
+    // directly, not via joinShare — a v1 guest join now records
+    // unknown-owner provenance and is gated from re-sharing (L8),
+    // which is a different path than the host upgrade tested here.
+    await seedDoc(id, 'Legacy')
+    saveShares(secretKv, [
+      ...loadShares(),
+      {
+        recipeId: id,
+        room: roomForRecipe(id),
+        signaling: 'ws://127.0.0.1:9',
+        role: 'host' as const,
+      },
+    ])
     expect(getShare(id)?.secret).toBeUndefined()
     const p1 = await shareRecipe(id, 'Legacy', 'ws://127.0.0.1:9')
     expect(p1.secret).toBeTruthy()

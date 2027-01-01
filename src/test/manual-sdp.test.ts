@@ -45,6 +45,7 @@ import {
   channelTagFor,
   createFriendInvite,
   helloMessage,
+  helloMessageV4,
   isInviteUsed,
   listFriends,
   pairIdFor,
@@ -179,6 +180,9 @@ describe('manual SDP blob codec', () => {
     const { alice, invite } = await makeInvite()
     const expired = {
       ...invite,
+      // L7: both timestamps required, bounded window — an expired
+      // invite is one whose whole window is in the past.
+      createdAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     }
     expect(() => decodeManualOffer(encodeManualOffer(FAKE_SDP, expired))).toThrow(
@@ -513,25 +517,42 @@ describe('manual hello exchange (loopback channels, real pairing code)', () => {
     expect(listFriends(kvA)).toHaveLength(2)
   })
 
-  it('the shared hello bytes are exactly the v2 message', async () => {
+  it('the shared hello bytes are exactly the v4 message (L7 freshness)', async () => {
     const alice = await identityFromSeed(seed(41))
     const invite = await createFriendInvite(alice, 'Alice', 'wss://test:4444')
     const pairId = await pairIdFor(invite.pairSecret)
     const hello = await buildMyHello(alice, 'Alice', invite.room, pairId)
     expect(hello.channelVersion).toBe(2)
-    // The signature verifies against the v2 message — the same bytes
-    // the signaling path signs. A hello for another room does not.
+    // The signature verifies against the v4 message (room+did+
+    // pairId+issuedAt+nonce) — the same bytes the signaling path
+    // signs. A hello for another room, or the legacy v2 message,
+    // does not verify.
+    expect(hello.issuedAt).toBeTypeOf('number')
+    expect(hello.nonce).toBeTruthy()
     expect(
       await verifyDetached(
         alice.did,
-        helloMessage(invite.room, alice.did, pairId),
+        helloMessageV4(invite.room, alice.did, pairId, hello.issuedAt!, hello.nonce!),
         base64ToU8(hello.sig),
       ),
     ).toBe(true)
     expect(
       await verifyDetached(
         alice.did,
-        helloMessage('longtable-pair-0000000000000000', alice.did, pairId),
+        helloMessage(invite.room, alice.did, pairId),
+        base64ToU8(hello.sig),
+      ),
+    ).toBe(false)
+    expect(
+      await verifyDetached(
+        alice.did,
+        helloMessageV4(
+          'longtable-pair-00000000000000000000000000000000',
+          alice.did,
+          pairId,
+          hello.issuedAt!,
+          hello.nonce!,
+        ),
         base64ToU8(hello.sig),
       ),
     ).toBe(false)
@@ -557,6 +578,9 @@ describe('exchangeHelloOverChannel invite expiry re-check (L-NEW-14)', () => {
     const { alice, invite } = await makeInvite()
     const expired = {
       ...invite,
+      // L7: both timestamps required, bounded window — an expired
+      // invite is one whose whole window is in the past.
+      createdAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     }
     const [chA] = createLoopbackHelloChannels()

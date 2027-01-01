@@ -208,13 +208,23 @@ valid); a field that is present replaces that store wholesale.
 
 ### Deliberately NOT in the backup
 
-- Hub configuration (re-enterable in Hubs settings, TURN credentials
-  included — they must be re-entered after a restore).
 - The ATProto publishing session (a login — sign in again under
-  Publishing). Public PDS records themselves live on the PDS, not on
-  the device, and are unaffected by restore.
-- Local API settings (off after a restore, with the token lost —
-  re-enable under the API settings).
+  Publishing). Restore CLEARS any existing session: leaving the
+  previous identity's login live beside the restored identity was
+  the M9 mixed-identity state. Public PDS records themselves live
+  on the PDS, not on the device, and are unaffected by restore.
+- Local API settings (cleared by restore: off, token gone —
+  re-enable under the API settings). A token must not silently
+  re-enable on a new device via a backup file.
+
+Hub configuration IS in the backup since M9 (TURN credentials ride
+inside the encrypted file, as they ride in a hub invite link) and
+replaces the local registry wholesale on restore — restoring
+another device's hubs is the device-migration case. An old backup
+without hub/AppView fields clears both to defaults instead of
+keeping the previous identity's. The pre-restore snapshot covers
+the session, hub, local-API, and AppView keys, and rollback flushes
+the secret store before reporting completeness.
 - The stable Yjs client id (`longtable:client-id` — device-local,
   regenerable; restored docs carry their own state).
 
@@ -302,8 +312,8 @@ silently destroys it and never silently works around it.
   shelf docs, the publications list, and the secondary security state
   — and is the one writer allowed to overwrite a damaged store (it
   clears the damage record first, after the backup itself validated).
-  Not in the backup, and therefore not healed by restore: hub
-  configuration and the local API settings. For those, the banner
+  Not in the backup, and therefore not healed by restore: the
+  local API settings (restore clears them). For those, the banner
   offers "Discard damaged copy": the live damaged value is removed
   (the quarantine copy keeps the bytes) and the store heals to its
   default — re-enter the hubs, re-enable the API.

@@ -327,15 +327,17 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
           <summary>What’s in the encrypted backup — and what isn’t</summary>
           <p className="muted">
             Identity key, friends and pair secrets, key vault, shares,
-            all recipes, the publications list, and the secondary security
-            state (used invites, pending revocations, device pins, and
-            which recipes you received from friends). Protected by a
-            passphrase only you know — it is never stored on this device,
-            and without it the backup cannot be opened. There is no
-            recovery. Not in the backup: hub configuration, the publishing
-            sign-in, the public records themselves (they live on the
-            publishing server), and local API settings — those need
-            re-entering or re-signing after a restore.
+            all recipes, the publications list, hub configuration, and
+            the secondary security state (used invites, pending
+            revocations, device pins, and which recipes you received
+            from friends). Protected by a passphrase only you know — it
+            is never stored on this device, and without it the backup
+            cannot be opened. There is no recovery. Not in the backup:
+            the publishing sign-in, the public records themselves (they
+            live on the publishing server), and local API settings.
+            Restoring replaces the hubs with the backup&apos;s, signs
+            out of publishing, and turns the local API off — sign in
+            again after a restore.
             {!identity && (
               <>
                 {' '}Creating a backup needs a working device identity, so
@@ -372,7 +374,8 @@ export function BackupPanel({ identity, onClose, onRestored, recipeCount, onBack
         <h3>Restore from a backup</h3>
         <p className="muted">
           Restoring <strong>replaces everything on this device</strong>{' '}
-          with what is in the backup file.
+          with what is in the backup file — including hub configuration.
+          It also signs out of publishing and turns the local API off.
         </p>
         <label className="field-label" htmlFor="restore-file">Backup file</label>
         <input

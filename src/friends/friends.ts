@@ -49,6 +49,7 @@ import {
 import { base64ToU8, u8ToBase64, u8ToHex, utf8ToU8 } from '../identity/codec'
 import { getOrCreateDoc, getRepo, type YjsStore } from '../store/repo'
 import { getActiveHub, getIceServers, getSignalingUrls } from '../hubs/hubs'
+import { assertSafeWsUrl } from '../hubs/endpointUrls'
 import {
   assertIceServersUsable,
   clearPeerError,
@@ -93,7 +94,11 @@ export interface FriendInvitePayload {
   room: string
   /** Base64 32-byte pair secret. Whoever holds the invite becomes the friend. */
   pairSecret: string
-  /** ISO timestamp the invite was minted (M2: invites expire). */
+  /**
+   * ISO timestamp the invite was minted (M2: invites expire).
+   * Required on parse since L7 (2026-12-31 review): a no-timestamp
+   * invite is a crafted or pre-M2 code and must not live forever.
+   */
   createdAt?: string
   /** ISO timestamp after which the invite must not be accepted (M2). */
   expiresAt?: string
@@ -318,7 +323,10 @@ export async function createFriendInvite(
   signaling: string = getActiveHub().signalingUrl,
 ): Promise<FriendInvitePayload> {
   await cryptoReady()
-  const room = `longtable-pair-${u8ToHex(sodium.randombytes_buf(8))}`
+  // L7: 128-bit room name (was 64-bit). The invite format is
+  // unchanged (v2, same prefix), and older builds accept any
+  // longtable-pair- room, so mixed-version pairing still works.
+  const room = `longtable-pair-${u8ToHex(sodium.randombytes_buf(16))}`
   const pairSecret = u8ToBase64(sodium.randombytes_buf(32))
   const createdAt = new Date().toISOString()
   return {
@@ -367,44 +375,67 @@ export function parseFriendInvite(text: string): FriendInvitePayload {
   } catch {
     throw new Error('That code is not a valid Longtable friend invitation.')
   }
-  // M2: invites expire. Minted-before-expiry invites carry no timestamps
-  // and stay accepted (compat); anything carrying an expiry is enforced.
-  if (o.expiresAt !== undefined) {
-    const exp = Date.parse(o.expiresAt)
-    if (!Number.isFinite(exp)) {
-      throw new Error('That code is not a valid Longtable friend invitation.')
-    }
-    if (Date.now() > exp) {
-      throw new Error(
-        'That invite code has expired — ask your friend to show a fresh invite code.',
-      )
-    }
+  // L8 overlap: the invite's signaling URL is peer-supplied — a QR
+  // code must not point pairing at a plaintext ws:// attacker server.
+  // Same rule as hub endpoints: wss anywhere, ws loopback only.
+  try {
+    assertSafeWsUrl(o.signaling, 'Signaling URL')
+  } catch {
+    throw new Error(
+      'That invite code points at an unsafe signaling server (plain ws:// ' +
+        'to a non-local host) — ask your friend to show a fresh invite code.',
+    )
   }
-  if (o.createdAt !== undefined && !Number.isFinite(Date.parse(o.createdAt))) {
-    throw new Error('That code is not a valid Longtable friend invitation.')
-  }
+  assertInviteWindow(o as FriendInvitePayload)
   return obj as FriendInvitePayload
 }
 
+/** Clock-skew allowance for invite timestamps between two devices. */
+export const INVITE_CLOCK_SKEW_MS = 5 * 60 * 1000
+
 /**
- * Re-check an already-parsed invite's expiry at pairing time
- * (L-NEW-14). parseFriendInvite enforces expiry when the code is
- * first read, but the human copy-paste round-trip (manual SDP) or a
- * slow join can cross the deadline before pairing starts — an invite
- * that expired in between must not pair. Same rule as
- * parseFriendInvite: invites without an expiry stay accepted (compat).
+ * Invite lifetime window (M2 + L7): BOTH timestamps are required and
+ * the window is bounded. A no-expiry invite (crafted, or minted
+ * before M2) is refused — it would otherwise be a bearer credential
+ * that never expires; the compat cost is nil in practice, because
+ * every invite minted since M2 carries both timestamps and expires
+ * within INVITE_TTL_MS anyway, so a still-circulating pre-M2 code is
+ * long stale. A crafted far-future expiry is refused the same way:
+ * expiresAt - createdAt may not exceed the TTL (plus skew), and
+ * createdAt may not be in the future beyond skew.
  */
-export function assertInviteNotExpired(invite: FriendInvitePayload): void {
-  if (invite.expiresAt === undefined) return
-  const exp = Date.parse(invite.expiresAt)
-  if (!Number.isFinite(exp)) {
+export function assertInviteWindow(invite: FriendInvitePayload): void {
+  const created =
+    invite.createdAt !== undefined ? Date.parse(invite.createdAt) : NaN
+  const exp =
+    invite.expiresAt !== undefined ? Date.parse(invite.expiresAt) : NaN
+  if (!Number.isFinite(created) || !Number.isFinite(exp)) {
+    throw new Error(
+      'That invite code has no expiry — ask your friend to show a fresh invite code.',
+    )
+  }
+  const now = Date.now()
+  if (created > now + INVITE_CLOCK_SKEW_MS || exp - created > INVITE_TTL_MS + INVITE_CLOCK_SKEW_MS || exp <= created) {
     throw new Error('That code is not a valid Longtable friend invitation.')
   }
-  if (Date.now() > exp) {
+  if (now > exp) {
     throw new Error(
       'That invite code has expired — ask your friend to show a fresh invite code.',
     )
   }
+}
+
+/**
+ * Re-check an already-parsed invite's expiry at pairing time
+ * (L-NEW-14). parseFriendInvite enforces the window when the code is
+ * first read, but the human copy-paste round-trip (manual SDP) or a
+ * slow join can cross the deadline before pairing starts — an invite
+ * that expired in between must not pair. Same bounded-window rule
+ * as parseFriendInvite (L7: no-expiry invites are refused here too,
+ * so a programmatically constructed invite cannot bypass parse).
+ */
+export function assertInviteNotExpired(invite: FriendInvitePayload): void {
+  assertInviteWindow(invite)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +470,26 @@ export interface Hello {
    * pairings after a legacy sunset (a behavior change, not built).
    */
   channelVersion?: number
+  /**
+   * Hello mint time, ms epoch (L7). Signed (v4 message) together
+   * with `nonce`; verifyPeerHello refuses a hello older than
+   * HELLO_MAX_AGE_MS or implausibly future-dated, so a captured
+   * hello cannot be replayed for the invite's whole 24h TTL.
+   * Absent = pre-L7 peer: its v2 hello is still accepted for
+   * mixed-version pairing (compat decision — the replay surface
+   * then exists only for legacy peers, exactly as before; a new
+   * peer's hello cannot be stripped back to v2 because the
+   * signature covers the timestamp and nonce).
+   */
+  issuedAt?: number
+  /** Base64 16-byte random nonce, signed with issuedAt (L7). */
+  nonce?: string
 }
+
+/** Oldest a signed hello may be when judged (L7 freshness window). */
+export const HELLO_MAX_AGE_MS = 10 * 60 * 1000
+/** How far in the future a hello may be dated (device clock skew). */
+export const HELLO_MAX_FUTURE_MS = 5 * 60 * 1000
 
 const HELLO_MAP = 'pairing'
 
@@ -456,6 +506,24 @@ const HELLO_MAP = 'pairing'
  */
 export function helloMessage(room: string, did: string, pairId: string): Uint8Array {
   return utf8ToU8(`longtable-pair:v2:${room}:${did}:${pairId}`)
+}
+
+/**
+ * The exact bytes a fresh hello signs (L7, v4):
+ *   longtable-pair:v4:<room>:<did>:<pairId>:<issuedAtMs>:<nonceB64>
+ * Binding the mint time + nonce into the signature is what makes
+ * the freshness window in verifyPeerHello unforgeable: a replayed
+ * hello carries its original (stale) timestamp, and re-dating it
+ * breaks the signature. Exported for unit tests.
+ */
+export function helloMessageV4(
+  room: string,
+  did: string,
+  pairId: string,
+  issuedAt: number,
+  nonce: string,
+): Uint8Array {
+  return utf8ToU8(`longtable-pair:v4:${room}:${did}:${pairId}:${issuedAt}:${nonce}`)
 }
 
 /**
@@ -490,22 +558,39 @@ export interface VerifyHelloContext {
   pairId: string
   expectedPeerDid: string | null
   expectedPeerName?: string | null
+  /** Judge-time clock for the L7 freshness window (tests inject). */
+  nowMs?: number
 }
 
 export type VerifyHelloResult =
   | { ok: true; did: string; name: string; channelVersion?: number }
   | { ok: false; reason: string }
 
-/** Build my own hello: v2 signature over room+did+pairId, plus the M3 name signature. */
+/**
+ * Build my own hello: v4 signature over room+did+pairId+issuedAt+
+ * nonce (L7 freshness), plus the M3 name signature. Recorded
+ * compat decision: a pre-L7 build verifies only the v2 message and
+ * will refuse this hello, so pairing a new build with a pre-L7
+ * build fails until the old side updates. That hard cutover is
+ * deliberate — a dual-signed hello an attacker can strip back to
+ * the replayable v2 form would not be replay protection. Pairing
+ * is a rare, both-parties-present action; "update the app" is a
+ * reasonable ask there. (This judge still accepts a genuine legacy
+ * v2 hello — see verifyPeerHello — which cannot be forged from a
+ * captured v4 hello, whose signature covers the timestamp.)
+ */
 export async function buildMyHello(
   identity: Identity,
   myName: string,
   room: string,
   pairId: string,
 ): Promise<Hello> {
+  await cryptoReady()
+  const issuedAt = Date.now()
+  const nonce = u8ToBase64(sodium.randombytes_buf(16))
   const sig = await signDetached(
     identity,
-    helloMessage(room, identity.did, pairId),
+    helloMessageV4(room, identity.did, pairId, issuedAt, nonce),
   )
   // M3: sign my own display name into the hello as well.
   const nameSig = await signDetached(
@@ -519,6 +604,8 @@ export async function buildMyHello(
     nameSig: u8ToBase64(nameSig),
     // v2 channel binding (S8): this side derives DID-bound rooms/docs.
     channelVersion: 2,
+    issuedAt,
+    nonce,
   }
 }
 
@@ -556,7 +643,43 @@ export async function verifyPeerHello(
       return false
     }
   }
-  if (
+  // L7: a hello carrying issuedAt+nonce is judged on the v4
+  // message AND the freshness window — a captured hello replayed
+  // after HELLO_MAX_AGE_MS is refused even though its signature is
+  // genuine. A hello with neither field is a pre-L7 peer's v2 hello
+  // (accepted; it cannot be manufactured from a captured v4 hello).
+  // Exactly one of the two fields is malformed, never legacy.
+  const hasIssuedAt = hello.issuedAt !== undefined
+  const hasNonce = hello.nonce !== undefined
+  if (hasIssuedAt !== hasNonce) {
+    return { ok: false, reason: 'hello timestamp/nonce malformed' }
+  }
+  if (hasIssuedAt && hasNonce) {
+    if (
+      typeof hello.issuedAt !== 'number' ||
+      !Number.isFinite(hello.issuedAt) ||
+      typeof hello.nonce !== 'string' ||
+      !hello.nonce
+    ) {
+      return { ok: false, reason: 'hello timestamp/nonce malformed' }
+    }
+    const now = ctx.nowMs ?? Date.now()
+    if (now - hello.issuedAt > HELLO_MAX_AGE_MS) {
+      return { ok: false, reason: 'hello is stale (possible replay)' }
+    }
+    if (hello.issuedAt - now > HELLO_MAX_FUTURE_MS) {
+      return { ok: false, reason: 'hello is future-dated' }
+    }
+    if (
+      !(await verifies(
+        hello.did,
+        helloMessageV4(ctx.room, hello.did, ctx.pairId, hello.issuedAt, hello.nonce),
+        hello.sig,
+      ))
+    ) {
+      return { ok: false, reason: 'hello signature does not verify' }
+    }
+  } else if (
     !(await verifies(
       hello.did,
       helloMessage(ctx.room, hello.did, ctx.pairId),

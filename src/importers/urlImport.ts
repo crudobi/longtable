@@ -3,15 +3,30 @@ import { blobToDataUrl, MAX_PHOTO_BYTES } from './photoImport'
 import { normalizeRecipeYield, normalizeTags } from './contract'
 import { stepsFromInstructions } from './howtoSteps'
 import { isoDurationToMinutes } from './isoDuration'
+import { isPrivateOrLoopbackHost } from '../hubs/endpointUrls'
+
+/** Re-exported for tests/callers; defined in endpointUrls (L6/L7 share it). */
+export { isPrivateOrLoopbackHost }
 
 /**
  * URL recipe importer.
  *
- * SECURITY/AUDIT NOTE: this module contains the ONLY fetch() calls in the
- * entire Longtable Phase 0 app. URL import is strictly user-initiated
- * (paste a link, tap "Fetch") and clearly labeled in the UI. Everything
- * else in the app works fully offline; there are no CDN fonts, no
- * analytics, and no other external requests.
+ * SECURITY/AUDIT NOTE: URL import is strictly user-initiated (paste a
+ * link, tap "Fetch") and clearly labeled in the UI. It is NOT the only
+ * fetch() in the app — Discover/binding (src/public/), hub endpoints,
+ * and publishing also fetch — but it is the only path that fetches a
+ * page (and page-chosen photo URLs) from an arbitrary site the user
+ * pasted, so its bounds are strict (M7, 2026-12-31 review): the page
+ * fetch times out and its body is read as a stream under a hard byte
+ * cap; each photo likewise streams under MAX_PHOTO_BYTES and is
+ * aborted the moment it crosses the cap, never fully buffered first;
+ * and a photo URL naming a private/loopback host is refused unless
+ * the user-entered page itself is on that same host (a public page
+ * must not be able to make the app GET LAN addresses). Redirects are
+ * checked the same way via the response's final URL. Residual: a
+ * public hostname that resolves to a private address (DNS rebinding)
+ * cannot be detected from a browser/WebView fetch — the caps and
+ * timeout still bound what such a fetch can do.
  *
  * PHOTOS (H10): a page's photo URLs are NOT stored as remote URLs. A
  * stored `https://…` photo can never be published (publishRecipe only
@@ -26,6 +41,14 @@ import { isoDurationToMinutes } from './isoDuration'
 
 /** Longest a photo fetch may hang before the photo is dropped. */
 export const PHOTO_FETCH_TIMEOUT_MS = 15_000
+/** Longest the page fetch itself may hang before the import fails. */
+export const PAGE_FETCH_TIMEOUT_MS = 20_000
+/**
+ * Hard cap on the page body (M7): recipe HTML with inline JSON-LD is
+ * rarely over 1–2 MiB; 5 MiB is generous headroom while bounding what
+ * a hostile or broken page can make the app buffer and parse.
+ */
+export const MAX_PAGE_BYTES = 5 * 1024 * 1024
 /** Most photos kept from one page (matches the store's per-recipe cap). */
 export const MAX_URL_PHOTOS = 20
 
@@ -46,6 +69,15 @@ export interface UrlImportOptions {
    * blobToDataUrl). Injectable for tests — node/jsdom have no canvas.
    */
   toDataUrl?: (blob: Blob) => Promise<string>
+  /**
+   * The user-entered page URL the photo URLs came from (M7). A photo
+   * on a private/loopback host is fetched only when it is the SAME
+   * host as this page — the user chose to import from that host, so
+   * its own photos are in scope; a public page pointing at LAN
+   * addresses is not. Absent (direct fetchRemotePhotos callers):
+   * private/loopback photo hosts are always refused.
+   */
+  pageUrl?: string
 }
 
 export class UrlImportError extends Error {
@@ -68,6 +100,97 @@ function normalizeUrl(raw: string): string {
   }
 }
 
+/**
+ * Why a page-chosen photo URL must not be fetched, or null when it
+ * may (M7): non-http(s) schemes, embedded credentials, and
+ * private/loopback hosts other than the user-entered page's own host
+ * are refused before any request is made.
+ */
+function photoUrlRefusal(href: string, pageUrl?: string): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(href)
+  } catch {
+    return 'it is not a valid URL'
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `it uses the ${parsed.protocol} scheme, not http or https`
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return 'it has a username or password embedded in it'
+  }
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    let pageHost: string
+    try {
+      pageHost = pageUrl ? new URL(pageUrl).hostname : ''
+    } catch {
+      pageHost = ''
+    }
+    const bare = (h: string) => h.replace(/^\[|\]$/g, '').toLowerCase()
+    if (!pageHost || bare(pageHost) !== bare(parsed.hostname)) {
+      return 'it points at a private or local-network address, which a web page may not make this app fetch'
+    }
+  }
+  return null
+}
+
+/** Thrown by readBodyCapped when a streamed body crosses its cap. */
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('body too large')
+    this.name = 'BodyTooLargeError'
+  }
+}
+
+/**
+ * Read a response body as a stream under a hard byte cap (M7, the
+ * appview/media.mjs pattern): chunks are counted as they arrive and
+ * the read is cancelled the moment the cap is crossed, so a chunked
+ * or content-length-lying server can never make the app buffer more
+ * than the cap plus one chunk. Falls back to arrayBuffer()/text()
+ * with a post-read cap check only when the response exposes no
+ * readable stream (test doubles; real fetch always has one).
+ */
+async function readBodyCapped(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const body = (res as { body?: ReadableStream<Uint8Array> | null }).body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new BodyTooLargeError()
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const out = new Uint8Array(total)
+    let at = 0
+    for (const chunk of chunks) {
+      out.set(chunk, at)
+      at += chunk.byteLength
+    }
+    return out
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw new BodyTooLargeError()
+    return buf
+  }
+  const text = await res.text()
+  const buf = new TextEncoder().encode(text)
+  if (buf.byteLength > maxBytes) throw new BodyTooLargeError()
+  return buf
+}
+
 /** Fetch a page and prefill recipe fields from its metadata. */
 export async function importRecipeFromUrl(
   rawUrl: string,
@@ -78,8 +201,20 @@ export async function importRecipeFromUrl(
   const url = normalizeUrl(rawUrl)
   let res: Response
   try {
-    res = await fetchFn(url, { headers: { accept: 'text/html,application/xhtml+xml' } })
-  } catch {
+    // M7: the page fetch times out like the photo fetches do — a
+    // slow or hung page must fail the import, never pin it.
+    res = await fetchFn(url, {
+      headers: { accept: 'text/html,application/xhtml+xml' },
+      signal: AbortSignal.timeout(PAGE_FETCH_TIMEOUT_MS),
+    })
+  } catch (e) {
+    if (e instanceof Error && e.name === 'TimeoutError') {
+      throw new UrlImportError(
+        'network',
+        'That page took too long to answer. Check the link and try again, ' +
+          'or copy the ingredients and steps by hand.',
+      )
+    }
     // A failed fetch in the browser is almost always CORS (or the host being
     // unreachable); either way the page cannot be read cross-origin.
     throw new UrlImportError(
@@ -91,13 +226,42 @@ export async function importRecipeFromUrl(
   if (!res.ok) {
     throw new UrlImportError('http', `The page returned HTTP ${res.status}.`)
   }
-  const html = await res.text()
+  // M7: a redirect is page-chosen too — if the final URL landed on a
+  // private/loopback host the user did not enter, refuse the body
+  // (the request already happened; nothing is read or parsed).
+  if (res.url) {
+    const refusal = photoUrlRefusal(res.url, url)
+    if (refusal) {
+      throw new UrlImportError(
+        'network',
+        'That link redirected somewhere this app will not read: ' + refusal + '.',
+      )
+    }
+  }
+  let html: string
+  try {
+    // M7: streamed under a hard cap — res.text() buffered unbounded.
+    html = new TextDecoder().decode(await readBodyCapped(res, MAX_PAGE_BYTES))
+  } catch (e) {
+    if (e instanceof BodyTooLargeError) {
+      throw new UrlImportError(
+        'parse',
+        `That page is larger than the ${MAX_PAGE_BYTES / (1024 * 1024)} MB ` +
+          'import limit. Copy the ingredients and steps by hand instead.',
+      )
+    }
+    throw new UrlImportError(
+      'network',
+      'Could not read that page — the site blocked cross-origin reading. ' +
+        'Copy the ingredients and steps by hand instead.',
+    )
+  }
   const recipe = parseRecipeHtml(html, url)
   // H10: re-host the page's photos as data URLs (see the header). The
   // recipe text imports even when every photo is dropped.
   const { photos, warnings } = await fetchRemotePhotos(
     recipe.photos ?? [],
-    options,
+    { ...options, pageUrl: url },
   )
   return { recipe: { ...recipe, photos }, photoWarnings: warnings }
 }
@@ -128,10 +292,29 @@ export async function fetchRemotePhotos(
       )
       continue
     }
+    // M7: page-chosen photo URLs are refused BEFORE any request when
+    // they name a private/loopback host (other than the entered
+    // page's own), a non-http(s) scheme, or embedded credentials.
+    const refusal = photoUrlRefusal(href, options.pageUrl)
+    if (refusal) {
+      warnings.push(`Photo ${href} was left out: ${refusal}.`)
+      continue
+    }
     try {
       const res = await fetchFn(href, {
         signal: AbortSignal.timeout(PHOTO_FETCH_TIMEOUT_MS),
       })
+      // M7: a redirect to a private/loopback host is page-chosen
+      // too — drop the photo without reading the body.
+      if (res.url) {
+        const redirectRefusal = photoUrlRefusal(res.url, options.pageUrl)
+        if (redirectRefusal) {
+          warnings.push(
+            `Photo ${href} was left out: it redirected somewhere this app will not fetch (${redirectRefusal}).`,
+          )
+          continue
+        }
+      }
       if (!res.ok) {
         warnings.push(`Photo ${href} was left out: the photo server returned HTTP ${res.status}.`)
         continue
@@ -150,12 +333,20 @@ export async function fetchRemotePhotos(
         )
         continue
       }
-      const buf = new Uint8Array(await res.arrayBuffer())
-      if (buf.byteLength > MAX_PHOTO_BYTES) {
-        warnings.push(
-          `Photo ${href} was left out: it is larger than the ${MAX_PHOTO_BYTES / (1024 * 1024)} MB photo limit.`,
-        )
-        continue
+      // M7: streamed under the cap and aborted the moment it is
+      // crossed — arrayBuffer() buffered the whole body first, so a
+      // chunked/lying server streamed unbounded bytes into memory.
+      let buf: Uint8Array
+      try {
+        buf = await readBodyCapped(res, MAX_PHOTO_BYTES)
+      } catch (e) {
+        if (e instanceof BodyTooLargeError) {
+          warnings.push(
+            `Photo ${href} was left out: it is larger than the ${MAX_PHOTO_BYTES / (1024 * 1024)} MB photo limit.`,
+          )
+          continue
+        }
+        throw e
       }
       if (buf.byteLength === 0) {
         warnings.push(`Photo ${href} was left out: the server returned an empty file.`)

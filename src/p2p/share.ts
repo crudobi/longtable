@@ -35,12 +35,15 @@
  * deletes the record — deleting the recipe or narrowing its visibility
  * without leaving would resurrect the room on the next launch.
  *
- * Provenance (H5): a v2 share payload names the recipe's owner DID
- * (SharePayload.ownerDid). joinShare records it as received
- * provenance, so the H4 gate refuses to publish or QR-share the
- * guest's copy onward — a guest can never re-publish the host's
- * recipe as their own. v1 payloads (no owner) stay ungated until
- * re-shared; see src/friends/provenance.ts.
+ * Provenance (H5 + L8): a v2 share payload names the recipe's
+ * owner DID (SharePayload.ownerDid) — unauthenticated payload data,
+ * recorded as a claimed owner. joinShare records received
+ * provenance for BOTH versions (v1: owner unknown), so the H4 gate
+ * refuses to publish or QR-share the guest's copy onward either
+ * way; the Join UI warns before a v1 join. The payload's signaling
+ * URL is validated at parse (L8): wss anywhere, ws loopback only —
+ * a QR code must not point the guest at a plaintext ws:// attacker
+ * signaling server. See src/friends/provenance.ts.
  */
 import * as Y from 'yjs'
 import { getOrCreateDoc, getRepo, dropDoc } from '../store/repo'
@@ -59,6 +62,7 @@ import {
   receivedRecipeRefusal,
   recordReceivedProvenance,
 } from '../friends/provenance'
+import { assertSafeWsUrl } from '../hubs/endpointUrls'
 import {
   assertIceServersUsable,
   clearPeerError,
@@ -751,24 +755,33 @@ async function doJoinShare(
       role: 'guest',
       ...(payload.secret ? { secret: payload.secret } : {}),
     })
-    // H5: a v2 payload names the recipe's owner — record provenance
-    // now, so the H4 gate refuses to publish or QR-share this copy
-    // onward. A v1 payload names nobody: the copy stays ungated until
-    // the host re-shares (v2) and this device re-joins. The write is
-    // inside the try: a corrupt provenance store fails the join
-    // closed (teardown above) rather than landing an ungated copy.
-    if (payload.ownerDid !== undefined) {
-      recordReceivedProvenance(
-        payload.recipeId,
-        {
-          ownerDid: payload.ownerDid,
-          ownerName: '',
-          recipeId: payload.recipeId,
-          receivedAt: new Date().toISOString(),
-        },
-        opts.kv ?? secretKv,
-      )
-    }
+    // H5 + L8: record provenance now, so the H4 gate refuses to
+    // publish or QR-share this copy onward. A v2 payload's ownerDid
+    // is unauthenticated payload data — recorded as 'claimed',
+    // never verified. A v1 payload names nobody — recorded as
+    // 'unknown' and gated the same way (the Join UI warns first);
+    // it no longer joins ungated. The write is inside the try: a
+    // corrupt provenance store fails the join closed (teardown
+    // above) rather than landing an ungated copy.
+    recordReceivedProvenance(
+      payload.recipeId,
+      payload.ownerDid !== undefined
+        ? {
+            ownerDid: payload.ownerDid,
+            ownerClaim: 'claimed' as const,
+            ownerName: '',
+            recipeId: payload.recipeId,
+            receivedAt: new Date().toISOString(),
+          }
+        : {
+            ownerDid: '',
+            ownerClaim: 'unknown' as const,
+            ownerName: '',
+            recipeId: payload.recipeId,
+            receivedAt: new Date().toISOString(),
+          },
+      opts.kv ?? secretKv,
+    )
   } catch (e) {
     if (!hadShare) {
       // Provider teardown never throws (leaveShare); the doc wipe is
@@ -869,6 +882,18 @@ export function parseSharePayload(text: string): SharePayload {
     typeof o.title !== 'string'
   ) {
     throw new Error('That code is not a valid Longtable share invitation.')
+  }
+  // L8: the signaling URL is peer-supplied (QR/paste) — validate it
+  // before any connection: wss anywhere, ws loopback only. A
+  // plaintext ws:// remote signaling server would see (and could
+  // tamper with) the pairing handshake.
+  try {
+    assertSafeWsUrl(o.signaling as string, 'Signaling URL')
+  } catch {
+    throw new Error(
+      'That share code points at an unsafe signaling server (plain ws:// ' +
+        'to a non-local host), so it was not joined.',
+    )
   }
   // H5: v2 carries the owner's DID (non-empty string, required — a
   // v2 payload without one is forged or corrupted); v1 carries none

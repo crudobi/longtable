@@ -98,7 +98,10 @@ import { PUBKEY_COLLECTION, type FetchFn } from './atproto'
 import { cryptoReady, publicKeyFromDid, type KeyValueStore } from '../identity/identity'
 import { utf8ToU8 } from '../identity/codec'
 import { pubkeyBindingMessage, pubkeyRkeyForDeviceDid, type PubkeyRecord } from './publish'
-import { isSafeEndpointUrl } from '../hubs/endpointUrls'
+import {
+  isPrivateOrLoopbackHost,
+  isSafeEndpointUrl,
+} from '../hubs/endpointUrls'
 import { readStoredJson } from '../store/corrupt'
 
 /** The public PLC directory (overridable per call for testnets). */
@@ -121,6 +124,7 @@ export type BindingReason =
   | 'binding-signature-invalid'
   | 'binding-deviceDid-mismatch'
   | 'binding-not-found'
+  | 'binding-not-registered'
   | 'binding-unavailable'
   | 'binding-unknown'
   | 'binding-uri-mismatch'
@@ -186,6 +190,18 @@ export interface VerifiedBinding {
   devicePublicKeyBytes: Uint8Array
   /** The binding record as fetched from the PDS. */
   record: PubkeyRecord
+  /**
+   * How the PDS that served the binding was chosen (L6):
+   * 'authoritative' = named by the author's DID document (PLC /
+   * did:web), so the binding establishes attribution to the
+   * account; 'hint-unverified' = the caller's fallback PDS, used
+   * when no DID document named a PDS (including an authoritative
+   * PLC 404 — the DID is not registered). A hint binding's
+   * signature is self-issued, so it proves only self-consistency:
+   * the recipe must be shown as UNVERIFIED, never as bound to the
+   * named author, and no TOFU pin is recorded from it.
+   */
+  attribution: 'authoritative' | 'hint-unverified'
 }
 
 /**
@@ -263,6 +279,13 @@ interface DidDocService {
 export type AuthorPdsResolution =
   | { status: 'ok'; url: string }
   | { status: 'no-pds' }
+  /**
+   * L6: every consulted directory authoritatively answered 404 —
+   * the DID is not registered there. Distinct from 'no-pds' (a DID
+   * document exists but names no PDS): a hint PDS must not
+   * establish attribution for an unregistered DID.
+   */
+  | { status: 'not-registered' }
   | { status: 'unavailable' }
 
 /**
@@ -302,12 +325,20 @@ async function resolveViaPlcList(
   plcUrls: string[],
 ): Promise<AuthorPdsResolution> {
   let sawUnavailable = false
+  let sawNoPds = false
   for (const plcUrl of plcUrls) {
     const res = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, plcUrl)
     if (res.status === 'ok') return res
     if (res.status === 'unavailable') sawUnavailable = true
+    if (res.status === 'no-pds') sawNoPds = true
   }
-  return sawUnavailable ? { status: 'unavailable' } : { status: 'no-pds' }
+  // F6 ordering preserved: any inconclusive directory poisons the
+  // result to 'unavailable' (fail closed, hint not consulted).
+  // 'not-registered' only when EVERY directory authoritatively
+  // 404'd; a single DID document without a PDS means the DID IS
+  // registered somewhere consulted ('no-pds').
+  if (sawUnavailable) return { status: 'unavailable' }
+  return sawNoPds ? { status: 'no-pds' } : { status: 'not-registered' }
 }
 
 function plcUrlList(
@@ -344,10 +375,49 @@ export async function resolveAuthorPdsUrlDetailed(
   if (accountDid.startsWith('did:plc:')) {
     docUrl = `${trimSlash(plcUrl)}/${accountDid}`
   } else if (accountDid.startsWith('did:web:')) {
+    // L6: sanitize every segment. decodeURIComponent alone let
+    // %2F/%40/%3A reshape the fetched URL (path traversal into
+    // another origin path, userinfo injection, port smuggling).
+    // Each segment is decoded, rejected if it contains a URL
+    // structural character, and re-encoded canonically. The host
+    // may carry one %3A port (the did:web spec's port form) with a
+    // numeric port; the host itself must be a plain hostname/IP
+    // and must not be private/loopback — the did:web host is
+    // author-chosen, not user-configured, so the endpointUrls
+    // plaintext-loopback allowance does not extend to it, and an
+    // https GET to a LAN host is refused outright.
     const parts = accountDid.slice('did:web:'.length).split(':')
     if (parts.length === 0 || !parts[0]) return { status: 'no-pds' }
-    const host = decodeURIComponent(parts[0])
-    const path = parts.slice(1).map((p) => decodeURIComponent(p)).join('/')
+    let host: string
+    let pathSegments: string[]
+    try {
+      const rawHost = decodeURIComponent(parts[0])
+      const portMatch = rawHost.match(/^([^:]+):(\d{1,5})$/)
+      const bareHost = portMatch ? portMatch[1] : rawHost
+      if (
+        !/^[A-Za-z0-9.-]+$/.test(bareHost) ||
+        bareHost.startsWith('.') ||
+        bareHost.includes('..') ||
+        isPrivateOrLoopbackHost(bareHost)
+      ) {
+        return { status: 'no-pds' }
+      }
+      host = portMatch ? `${bareHost}:${portMatch[2]}` : bareHost
+      pathSegments = parts.slice(1).map((p) => decodeURIComponent(p))
+      if (
+        pathSegments.some(
+          (seg) =>
+            !seg ||
+            /[/\\@:?#\s]/.test(seg) ||
+            [...seg].some((ch) => ch.charCodeAt(0) < 0x20),
+        )
+      ) {
+        return { status: 'no-pds' }
+      }
+    } catch {
+      return { status: 'no-pds' }
+    }
+    const path = pathSegments.map(encodeURIComponent).join('/')
     docUrl = path
       ? `https://${host}/${path}/.well-known/did.json`
       : `https://${host}/.well-known/did.json`
@@ -361,7 +431,11 @@ export async function resolveAuthorPdsUrlDetailed(
     return { status: 'unavailable' }
   }
   if (!res.ok) {
-    return res.status === 404 ? { status: 'no-pds' } : { status: 'unavailable' }
+    // L6: an authoritative 404 is 'not-registered', not 'no-pds' —
+    // the directory answered and the DID is not there.
+    return res.status === 404
+      ? { status: 'not-registered' }
+      : { status: 'unavailable' }
   }
   let doc: unknown
   try {
@@ -490,6 +564,9 @@ async function fetchBindingFromPds(
       devicePublicKey: checked.devicePublicKey,
       devicePublicKeyBytes: checked.devicePublicKeyBytes,
       record: value as PubkeyRecord,
+      // Placeholder: fetchAuthorBinding stamps the real attribution
+      // based on how this PDS was chosen (L6).
+      attribution: 'hint-unverified',
     },
   }
 }
@@ -532,7 +609,9 @@ export async function fetchAuthorBinding(
     // is irrelevant here — if it names the same PDS it is the same
     // fetch, and if it names another it is untrusted.
     const outcome = await fetchBindingFromPds(plc.url, accountDid, deviceDid, fetchFn)
-    if (outcome.status === 'ok') return outcome.binding
+    if (outcome.status === 'ok') {
+      return { ...outcome.binding, attribution: 'authoritative' }
+    }
     if (outcome.status === 'not-found') {
       throw new BindingVerificationError('binding-not-found')
     }
@@ -545,8 +624,15 @@ export async function fetchAuthorBinding(
     // that never happened.
     throw new BindingVerificationError('binding-unknown')
   }
-  // PLC answered but names no PDS for the author: the hint is the
-  // only candidate left.
+  // PLC answered but names no PDS for the author — either the DID
+  // document names none ('no-pds') or the DID is not registered in
+  // any consulted directory ('not-registered', L6). The hint is the
+  // only candidate left, and a binding fetched from it establishes
+  // NO attribution: it is returned marked 'hint-unverified' so the
+  // caller shows the recipe as unverified rather than bound to the
+  // named author (display-name spoofing of an unregistered DID was
+  // the L6 hole). Hub-local authors whose PLC the client was not
+  // configured with still open — honestly labeled.
   if (options.authorPdsUrl) {
     const outcome = await fetchBindingFromPds(
       trimSlash(options.authorPdsUrl),
@@ -554,13 +640,23 @@ export async function fetchAuthorBinding(
       deviceDid,
       fetchFn,
     )
-    if (outcome.status === 'ok') return outcome.binding
+    if (outcome.status === 'ok') {
+      return { ...outcome.binding, attribution: 'hint-unverified' }
+    }
     if (outcome.status === 'not-found') {
-      throw new BindingVerificationError('binding-not-found')
+      throw new BindingVerificationError(
+        plc.status === 'not-registered'
+          ? 'binding-not-registered'
+          : 'binding-not-found',
+      )
     }
     throw new BindingVerificationError('binding-unavailable')
   }
-  throw new BindingVerificationError('binding-not-found')
+  throw new BindingVerificationError(
+    plc.status === 'not-registered'
+      ? 'binding-not-registered'
+      : 'binding-not-found',
+  )
 }
 
 // ---------------------------------------------------------------------------

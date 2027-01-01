@@ -14,6 +14,10 @@ export function JoinModal({ onJoined, onClose }: Props) {
   const [code, setCode] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  // L8: a v1 share code names no owner — warn before joining; the
+  // copy will be gated (not publishable/shareable onward) with
+  // provenance unknown. Second click confirms.
+  const [v1Warning, setV1Warning] = useState<string | null>(null)
   const [scannerOpen, setScannerOpen] = useState(false)
   const scan = currentScanCapability()
   const dialogRef = useRef<HTMLDivElement | null>(null)
@@ -25,6 +29,11 @@ export function JoinModal({ onJoined, onClose }: Props) {
     try {
       // Scanned or pasted, the text takes the exact same parse path.
       const payload = parseSharePayload(text ?? code)
+      if (payload.v === 1 && v1Warning !== (text ?? code)) {
+        setV1Warning(text ?? code)
+        setBusy(false)
+        return
+      }
       await joinShare(payload)
       onJoined()
     } catch (e) {
@@ -57,6 +66,14 @@ export function JoinModal({ onJoined, onClose }: Props) {
         ) : (
           <p className="muted" data-testid="join-scan-unavailable">
             {scan.reason} Pasting the code still works.
+          </p>
+        )}
+        {v1Warning !== null && v1Warning === code && (
+          <p className="status" data-testid="join-v1-warning">
+            This is an older share code that does not name the recipe&apos;s
+            owner. You can still join, but the copy will be marked as
+            received from an unknown owner — you will not be able to
+            publish it or share it onward. Tap Join again to continue.
           </p>
         )}
         {error && (

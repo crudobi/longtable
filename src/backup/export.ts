@@ -62,8 +62,11 @@ export interface ExportedRecipe {
    * it and the publish/share gates can refuse it as not-ours.
    */
   provenance?: 'own' | 'received'
-  /** DID of the friend this copy was received from (received only). */
+  /** DID of the friend this copy was received from (received only;
+   * absent when ownerClaim is 'unknown', L8). */
   ownerDid?: string
+  /** How much the ownerDid is worth (L8; see provenance.ts). */
+  ownerClaim?: 'verified' | 'claimed' | 'unknown'
   /** Display name the owner announced, if known (received only). */
   ownerName?: string
   /** The owner's recipe id for this copy (received only). */
@@ -86,6 +89,7 @@ export interface ExportedFriend {
 export interface ExportProvenance {
   kind: 'own' | 'received'
   ownerDid?: string
+  ownerClaim?: 'verified' | 'claimed' | 'unknown'
   ownerName?: string
   ownerRecipeId?: string
 }
@@ -153,6 +157,7 @@ export function buildExport(
       // copy into an own one (see the module header).
       ...(provenance !== undefined ? { provenance: provenance.kind } : {}),
       ...(provenance?.ownerDid !== undefined ? { ownerDid: provenance.ownerDid } : {}),
+      ...(provenance?.ownerClaim !== undefined ? { ownerClaim: provenance.ownerClaim } : {}),
       ...(provenance?.ownerName !== undefined ? { ownerName: provenance.ownerName } : {}),
       ...(provenance?.ownerRecipeId !== undefined ? { ownerRecipeId: provenance.ownerRecipeId } : {}),
       ...(recipe.description !== undefined ? { description: recipe.description } : {}),
@@ -243,7 +248,15 @@ export function parseExport(text: string): LongtableExport {
     ) {
       throw new ExportError(`${where}: unknown provenance "${String(raw.provenance)}".`)
     }
-    if (raw.provenance === 'received') {
+    if (
+      raw.ownerClaim !== undefined &&
+      raw.ownerClaim !== 'verified' &&
+      raw.ownerClaim !== 'claimed' &&
+      raw.ownerClaim !== 'unknown'
+    ) {
+      throw new ExportError(`${where}: unknown ownerClaim "${String(raw.ownerClaim)}".`)
+    }
+    if (raw.provenance === 'received' && raw.ownerClaim !== 'unknown') {
       if (typeof raw.ownerDid !== 'string' || !raw.ownerDid.startsWith('did:key:z')) {
         throw new ExportError(`${where}: a received recipe must name its owner's DID.`)
       }
@@ -276,7 +289,10 @@ export function parseExport(text: string): LongtableExport {
       ...(raw.provenance === 'own' || raw.provenance === 'received'
         ? { provenance: raw.provenance }
         : {}),
-      ...(typeof raw.ownerDid === 'string' ? { ownerDid: raw.ownerDid } : {}),
+      ...(typeof raw.ownerDid === 'string' && raw.ownerDid ? { ownerDid: raw.ownerDid } : {}),
+      ...(raw.ownerClaim === 'verified' || raw.ownerClaim === 'claimed' || raw.ownerClaim === 'unknown'
+        ? { ownerClaim: raw.ownerClaim }
+        : {}),
       ...(typeof raw.ownerName === 'string' ? { ownerName: raw.ownerName } : {}),
       ...(typeof raw.ownerRecipeId === 'string' ? { ownerRecipeId: raw.ownerRecipeId } : {}),
       ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
@@ -341,7 +357,8 @@ export async function collectExport(
       provenance: prov
         ? {
             kind: 'received',
-            ownerDid: prov.ownerDid,
+            ...(prov.ownerDid ? { ownerDid: prov.ownerDid } : {}),
+            ...(prov.ownerClaim ? { ownerClaim: prov.ownerClaim } : {}),
             ...(prov.ownerName ? { ownerName: prov.ownerName } : {}),
             ...(prov.recipeId ? { ownerRecipeId: prov.recipeId } : {}),
           }
