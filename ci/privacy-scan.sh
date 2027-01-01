@@ -48,6 +48,34 @@
 #     paths. 0600, never in git. If STATE is set but the file is missing,
 #     the scan FAILS: missing patterns must not silently pass.
 #
+# Binary-class files in directory mode (L2, 2026-12-31 review) are
+# classified by EXACT suffix of the file name — never by a path glob,
+# so notes.img.txt and files under a *.img/ directory are scanned as
+# the text they are:
+#   * disk images (.img/.iso/.qcow2/.vmdk/.vdi, incl. .gz/.xz forms)
+#     are skipped entirely: grep -a treats a newline-less binary as
+#     one giant line, and a 39G disk image drove the ops scan to
+#     ~37-39G RSS and past its timeout on 2026-12-02. That fix stays.
+#   * gzipped TEXT logs (.log.gz/.txt.gz/.json.gz/.md.gz/.csv.gz) are
+#     decompress-streamed through both passes, so a credential in a
+#     rotated log is scanned (the old *.gz exclusion hid it).
+#   * archives/databases (.zip/.tar/.apk/.aab/.7z/.rar/.db/.sqlite*
+#     and non-text .gz/.xz) never go through grep -a (the same RSS
+#     class, narrowed but not closed before): they get a bounded-
+#     memory chunked search for the secrets literals instead
+#     (decompressing .gz/.xz streams), reported as file:0:secret-
+#     binary. Generic EREs are not run on them — EREs on binary
+#     bytes are noise-prone, the same residual --rev mode documents.
+#     Chunked search is capped (512MiB raw / 1GiB decompressed per
+#     file); a file over the cap is skipped with a stderr note and
+#     counted in the summary line, never silently.
+#   * symlinks in non-repo directory mode (the ops pass) are followed
+#     and their target scanned once (deduplicated by canonical path;
+#     broken links and directory links are skipped, so no loops; a
+#     link whose target matches an --exclude glob is excluded too).
+# Single-file mode is unchanged: a file named explicitly is always
+# scanned in full, whatever its suffix.
+#
 # Matches are filtered through the allow-list (file glob + ERE against
 # the matched text). Output is file:line + pattern class ONLY — matched
 # content is never printed, so a secret value can never reach stdout or
@@ -197,6 +225,178 @@ filter_excluded0() {
   mv "$kept" "$list"
 }
 
+# --- L2 binary-class handling (directory mode) ------------------------------
+SKIPPED_BINARY=0
+classify_file() { # path -> text|gz-text|chunked-raw|chunked-gzip|chunked-xz|skip
+  local base=${1##*/}
+  base=${base,,}
+  case "$base" in
+    *.img|*.iso|*.qcow2|*.vmdk|*.vdi|\
+    *.img.gz|*.iso.gz|*.qcow2.gz|*.vmdk.gz|*.vdi.gz|\
+    *.img.xz|*.iso.xz|*.qcow2.xz|*.vmdk.xz|*.vdi.xz) echo skip ;;
+    *.log.gz|*.txt.gz|*.json.gz|*.md.gz|*.csv.gz) echo gz-text ;;
+    *.gz) echo chunked-gzip ;;
+    *.xz) echo chunked-xz ;;
+    *.zip|*.tar|*.apk|*.aab|*.7z|*.rar|\
+    *.db|*.sqlite|*.sqlite3|\
+    *.db-wal|*.db-shm|*.db-journal|\
+    *.sqlite-wal|*.sqlite-shm|*.sqlite-journal|*.sqlite3-wal|*.sqlite3-shm|*.sqlite3-journal) echo chunked-raw ;;
+    *) echo text ;;
+  esac
+}
+
+# Partition a NUL-separated relative file list into text / gz-text /
+# chunked lists under $TMP; disk images are counted and dropped.
+partition_files0() { # list
+  local list=$1 f cls
+  : > "$TMP/text0"; : > "$TMP/gztext0"; : > "$TMP/chunked.tsv"
+  SKIPPED_BINARY=0
+  while IFS= read -r -d '' f; do
+    cls=$(classify_file "$f")
+    case "$cls" in
+      text) printf '%s\0' "$f" >> "$TMP/text0" ;;
+      gz-text) printf '%s\0' "$f" >> "$TMP/gztext0" ;;
+      skip) SKIPPED_BINARY=$((SKIPPED_BINARY + 1)) ;;
+      *) printf '%s\t%s\n' "$cls" "$f" >> "$TMP/chunked.tsv" ;;
+    esac
+  done < "$list"
+}
+
+# Bounded-memory chunked secrets search over the chunked list.
+# Python streams each file (decompressing .gz/.xz) in 1MiB chunks
+# with an overlap tail, so memory is O(chunk + longest secret),
+# never O(file) or O(line). Output: path<TAB>secret-index per file
+# with a hit (first matching literal); the literal itself is never
+# printed — bash resolves the index only to apply the allow-list.
+scan_chunked() { # target-dir
+  local target=$1
+  [ -s "$TMP/chunked.tsv" ] || return 0
+  [ -n "$SECRETS" ] || return 0
+  python3 - "$SECRETS" "$target" "$TMP/chunked.tsv" > "$TMP/chunked_hits" <<'PYEOF'
+import gzip, lzma, os, sys
+secrets_path, target, list_path = sys.argv[1:4]
+secrets = [l.rstrip("\n").encode() for l in open(secrets_path, encoding="utf-8", errors="surrogateescape")]
+secrets = [s.lower() for s in secrets if s]
+if not secrets:
+    sys.exit(0)
+overlap = max(len(s) for s in secrets) - 1
+RAW_CAP = 512 * 1024 * 1024
+DECOMP_CAP = 1024 * 1024 * 1024
+for line in open(list_path, encoding="utf-8", errors="surrogateescape"):
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    mode, _, rel = line.partition("\t")
+    path = os.path.join(target, rel)
+    try:
+        if mode == "chunked-raw":
+            if os.path.getsize(path) > RAW_CAP:
+                print(f"privacy-scan: note: {rel} over the 512MiB chunked-search cap; skipped", file=sys.stderr)
+                continue
+            fh = open(path, "rb")
+            cap = None
+        elif mode == "chunked-gzip":
+            fh = gzip.open(path, "rb")
+            cap = DECOMP_CAP
+        else:
+            fh = lzma.open(path, "rb")
+            cap = DECOMP_CAP
+    except OSError as e:
+        print(f"privacy-scan: note: cannot open {rel} for chunked search ({e.strerror}); skipped", file=sys.stderr)
+        continue
+    tail = b""
+    total = 0
+    hit = None
+    capped = False
+    try:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            buf = tail + chunk.lower()
+            for i, sec in enumerate(secrets):
+                if sec in buf:
+                    hit = i + 1
+                    break
+            if hit is not None:
+                break
+            if cap is not None and total > cap:
+                capped = True
+                break
+            tail = buf[-overlap:] if overlap > 0 else b""
+    except (OSError, EOFError, lzma.LZMAError) as e:
+        print(f"privacy-scan: note: {rel} unreadable as {mode} ({e}); skipped", file=sys.stderr)
+        hit = None
+        capped = False
+    finally:
+        fh.close()
+    if capped:
+        print(f"privacy-scan: note: {rel} over the 1GiB decompressed chunked-search cap; skipped", file=sys.stderr)
+    elif hit is not None:
+        print(f"{rel}\t{hit}")
+PYEOF
+  local f idx literal
+  while IFS="$(printf '\t')" read -r f idx || [ -n "$f" ]; do
+    [ -n "$f" ] || continue
+    literal=$(sed -n "${idx}p" "$SECRETS")
+    allowlisted "$f" "$literal" || printf '%s:0:secret-binary\n' "$f" >> "$HITS"
+  done < "$TMP/chunked_hits"
+}
+
+# Scan a partitioned directory-mode file list: text files through the
+# existing grep -a passes, gzipped text logs decompress-streamed
+# through the same passes (line numbers are decompressed lines),
+# binary-class files through the chunked secrets search.
+scan_directory() { # target-dir list0
+  local target=$1 list=$2 f rc
+  partition_files0 "$list"
+  if [ "$SECRETS_ONLY" = 0 ]; then
+    (cd "$target" && xargs -r -0 grep -HInoaE -f "$TMP/patterns" -- < "$TMP/text0" > "$TMP/generic_raw" || true)
+    filter_generic "$TMP/generic_raw"
+    while IFS= read -r -d '' f; do
+      gzip -dc -- "$target/$f" 2>/dev/null | grep --label="$f" -HInoaE -f "$TMP/patterns" - >> "$TMP/generic_raw"
+      rc=${PIPESTATUS[0]}
+      [ "$rc" = 0 ] || echo "privacy-scan: note: $f is not readable gzip; generic pass skipped it" >&2
+    done < "$TMP/gztext0"
+    # Re-filter only the gz-appended hits: filter_generic appends to
+    # HITS and HITS is deduplicated at the end, so re-filtering the
+    # whole raw file is harmless.
+    filter_generic "$TMP/generic_raw"
+  fi
+  if [ -n "$SECRETS" ]; then
+    (cd "$target" && xargs -r -0 grep -HInioaF -f "$SECRETS" -- < "$TMP/text0" > "$TMP/secrets_raw" 2>/dev/null || true)
+    filter_secrets "$TMP/secrets_raw"
+    while IFS= read -r -d '' f; do
+      gzip -dc -- "$target/$f" 2>/dev/null | grep --label="$f" -HInioaF -f "$SECRETS" - >> "$TMP/secrets_raw"
+      rc=${PIPESTATUS[0]}
+      [ "$rc" = 0 ] || echo "privacy-scan: note: $f is not readable gzip; secrets pass skipped it" >&2
+    done < "$TMP/gztext0"
+    filter_secrets "$TMP/secrets_raw"
+    scan_chunked "$target"
+  fi
+}
+
+# Non-repo directory mode: follow symlinks, scan each canonical
+# target once. Broken links and directory links are skipped (find
+# without -L never descends a symlinked dir, so no loops); a link
+# whose canonical target matches an --exclude glob is excluded even
+# when the link name does not.
+dedupe_symlinks0() { # target-dir list0 (in place)
+  local target=$1 list=$2 kept="$2.kept" f canon
+  local -A seen=()
+  : > "$kept"
+  while IFS= read -r -d '' f; do
+    canon=$(readlink -f -- "$target/$f" 2>/dev/null || true)
+    [ -n "$canon" ] && [ -f "$canon" ] || continue
+    if [ -n "${seen[$canon]:-}" ]; then continue; fi
+    seen[$canon]=1
+    if excluded "$canon"; then continue; fi
+    printf '%s\0' "$f" >> "$kept"
+  done < "$list"
+  mv "$kept" "$list"
+}
+
 if [ -n "$REV" ]; then
   # --- revision mode: git grep at <rev> in TARGET (a git repo) ---
   [ -d "$TARGET" ] || { echo "privacy-scan: --rev target is not a directory: $TARGET" >&2; exit 2; }
@@ -256,33 +456,17 @@ elif [ -d "$TARGET" ]; then
     (cd "$TARGET" && git ls-files --cached --others --exclude-standard -z > "$TMP/files0")
     filter_excluded0 "$TMP/files0"
     FILE_COUNT=$(tr -cd '\0' < "$TMP/files0" | wc -c)
-    if [ "$SECRETS_ONLY" = 0 ]; then
-      # N-L6: -a, same as the secrets pass below.
-      (cd "$TARGET" && xargs -r -0 grep -HInoaE -f "$TMP/patterns" -- < "$TMP/files0" > "$TMP/generic_raw" || true)
-      filter_generic "$TMP/generic_raw"
-    fi
-    if [ -n "$SECRETS" ]; then
-      # -a: binary files in the tree must still be searched for secrets
-      # literals (S30; grep without -a reports no match on binary input).
-      (cd "$TARGET" && xargs -r -0 grep -HInioaF -f "$SECRETS" -- < "$TMP/files0" > "$TMP/secrets_raw" || true)
-      filter_secrets "$TMP/secrets_raw"
-    fi
+    # N-L6/S30 -a passes for text files, L2 classification for
+    # binary-class files (see scan_directory).
+    scan_directory "$TARGET" "$TMP/files0"
   else
-    (cd "$TARGET" && find . -type f -not -path './.git/*' -not -path '*/node_modules/*' -printf '%P\0' > "$TMP/files0")
+    # L2: -type l included so symlinked files are scanned (target
+    # once, via dedupe_symlinks0); find -type f alone skipped them.
+    (cd "$TARGET" && find . \( -type f -o -type l \) -not -path './.git/*' -not -path '*/node_modules/*' -printf '%P\0' > "$TMP/files0")
     filter_excluded0 "$TMP/files0"
+    dedupe_symlinks0 "$TARGET" "$TMP/files0"
     FILE_COUNT=$(tr -cd '\0' < "$TMP/files0" | wc -c)
-    if [ "$SECRETS_ONLY" = 0 ]; then
-      # N-L6: -a, same as the secrets pass below.
-      (cd "$TARGET" && xargs -r -0 grep -HInoaE -f "$TMP/patterns" -- < "$TMP/files0" > "$TMP/generic_raw" || true)
-      filter_generic "$TMP/generic_raw"
-    fi
-    if [ -n "$SECRETS" ]; then
-      # -a: binary files must still be searched for secrets literals (S30).
-      # The secrets pass shares the same (exclusion-filtered) file list
-      # as the generic pass above, so --exclude applies to both.
-      (cd "$TARGET" && xargs -r -0 grep -HInioaF -f "$SECRETS" -- < "$TMP/files0" 2>/dev/null || true) > "$TMP/secrets_raw"
-      filter_secrets "$TMP/secrets_raw"
-    fi
+    scan_directory "$TARGET" "$TMP/files0"
   fi
 else
   echo "privacy-scan: target is neither a file nor a directory: $TARGET" >&2
@@ -304,5 +488,9 @@ if [ "$N" -gt 0 ]; then
   fi
   exit 1
 fi
-echo "privacy-scan: clean ($FILE_COUNT files scanned)"
+if [ "${SKIPPED_BINARY:-0}" -gt 0 ]; then
+  echo "privacy-scan: clean ($FILE_COUNT files scanned, $SKIPPED_BINARY disk-image files skipped by exact suffix)"
+else
+  echo "privacy-scan: clean ($FILE_COUNT files scanned)"
+fi
 exit 0

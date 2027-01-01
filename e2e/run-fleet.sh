@@ -190,26 +190,167 @@ port_listening() { ss -ltn 2>/dev/null | grep ":$1 " > /dev/null; }
 # up with no session to kill. A bare "already up" (or a kill-session
 # that no-ops) would then trust the orphan and skip the restart,
 # leaving stale code serving. After any kill, verify the port actually
-# went down; reclaim it with fuser if not; fail closed if it will not
-# die. A no-op when the port is already down. Second arg is the
-# protocol, tcp (default) or udp — TURN binds both, so its reclaim
-# calls this twice, once per protocol.
-reclaim_orphan_port() { # port [tcp|udp]
-  local port="$1" proto="${2:-tcp}" j
+# went down; reclaim it if not; fail closed if it will not die. A
+# no-op when the port is already down.
+#
+# M8 (2026-12-31 review): reclaim kills by IDENTITY, never by port
+# alone. The old `fuser -k <port>` killed whatever same-user process
+# held the port — including the user's own unrelated hub/AppView/dev
+# server that happened to sit on a rig port. Now every holder pid is
+# verified against the expected rig service (cmdline shape, plus cwd
+# or pidfile where the cmdline alone is ambiguous) before any signal
+# is sent, and only the verified pids are signalled. A holder that
+# does not match the rig identity is NEVER killed: reclaim fails
+# loudly naming the pid + comm (never the full cmdline, which could
+# carry someone else's arguments), and the caller fails — except TURN,
+# whose foreign-holder path warns and continues without rig TURN.
+# A port that is up with NO visible holder is held by another user
+# (fuser only sees same-user sockets): also never killed, also loud.
+udp_listening()  { ss -lun 2>/dev/null | grep ":$1 " > /dev/null; }
+
+port_holders() { # port proto -> holder pids (same-user only), space-separated
+  fuser "$1/$2" 2>/dev/null || true
+}
+holder_cmdline() { # pid -> cmdline with NULs as spaces (empty if gone)
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+holder_cwd() { # pid -> cwd, "(deleted)" suffix stripped (CI worktrees)
+  local cwd
+  cwd=$(readlink "/proc/$1/cwd" 2>/dev/null || true)
+  printf '%s' "${cwd% (deleted)}"
+}
+holder_comm() { # pid -> short comm name, for loud-but-safe messages
+  cat "/proc/$1/comm" 2>/dev/null || echo "?"
+}
+holder_unit() { # pid -> systemd unit from its cgroup, if any
+  # A rig service under a systemd unit (the testnet PDS runs as a
+  # user unit, not a tmux session) is MANAGED, not an orphan: its
+  # session being absent is the normal state, and killing it would
+  # fight the service manager (and wipe the testnet's in-memory PLC).
+  grep -aoE '[A-Za-z0-9_.@-]+\.service' "/proc/$1/cgroup" 2>/dev/null | head -1 || true
+}
+
+# rig_identity_matches <identity> <pid>: 0 when the pid's cmdline/cwd/
+# pidfile match the rig service shape this script starts. Patterns
+# anchor on the script path + distinguishing arguments, and tolerate
+# the repo being a CI worktree (paths differ, suffixes do not).
+rig_identity_matches() {
+  local identity=$1 pid=$2 cmd cwd
+  cmd=$(holder_cmdline "$pid")
+  [ -n "$cmd" ] || return 1
+  case "$identity" in
+    signaling)
+      case "$cmd" in *"/signaling/server.mjs"*) return 0 ;; esac ;;
+    turn)
+      # Rig coturn only: the generated rig config path, or the pid
+      # recorded in the rig pidfile. A system coturn (its own config
+      # under /etc) matches neither and is foreign.
+      case "$cmd" in *"turnserver"*"longtable-ci/turnserver.conf"*) return 0 ;; esac
+      if [ -f "$TURN_PID" ] && [ "$(cat "$TURN_PID" 2>/dev/null)" = "$pid" ]; then
+        case "$cmd" in *"turnserver"*) return 0 ;; esac
+      fi ;;
+    tls-pds)
+      case "$cmd" in *"/tls-proxy.mjs 2584 "*) return 0 ;; esac ;;
+    tls-appview)
+      case "$cmd" in *"/tls-proxy.mjs 3211 "*) return 0 ;; esac ;;
+    appview)
+      # Started as `cd appview && node index.mjs`: the cmdline alone
+      # is generic, so the cwd must be an appview dir too.
+      cwd=$(holder_cwd "$pid")
+      case "$cmd" in *"node index.mjs"*|*"node "*"appview/index.mjs"*)
+        case "$cwd" in */appview) return 0 ;; esac ;;
+      esac ;;
+    appium)
+      # The rig's distinguishing flags, not just any Appium a user
+      # might run for another project on the default port.
+      case "$cmd" in *"appium"*"--port 4723"*"--allow-insecure"*) return 0 ;; esac ;;
+    fixture)
+      case "$cmd" in *"/fixtures/serve-https.py"*" 18443"*) return 0 ;; esac ;;
+    testnet)
+      # Started as `cd services/atproto-testnet && node start.mjs`
+      # (tmux) or the same shape under the user unit.
+      cwd=$(holder_cwd "$pid")
+      case "$cmd" in *"node start.mjs"*|*"node "*"atproto-testnet/start.mjs"*)
+        case "$cwd" in */services/atproto-testnet) return 0 ;; esac ;;
+      esac ;;
+    *) say "ERROR: rig_identity_matches: unknown identity '$identity'" >&2; return 1 ;;
+  esac
+  return 1
+}
+
+# verify_rig_holder <identity> <port> [proto] [quiet]
+#   0 = port down, or every visible holder matches the rig identity
+#   1 = a holder does NOT match (or none is visible: another user's
+#       process). Loud unless "quiet" (TURN downgrades to a warning).
+# Never signals anything.
+verify_rig_holder() {
+  local identity=$1 port=$2 proto=${3:-tcp} quiet=${4:-} holders pid
+  if [ "$proto" = "udp" ]; then udp_listening "$port" || return 0
+  else port_listening "$port" || return 0; fi
+  holders=$(port_holders "$port" "$proto")
+  if [ -z "${holders// /}" ]; then
+    [ "$quiet" = "quiet" ] || say "ERROR: :$port/$proto is up but no same-user holder is visible (another user's process?) — refusing to trust or kill it as the rig $identity" >&2
+    return 1
+  fi
+  for pid in $holders; do
+    if ! rig_identity_matches "$identity" "$pid"; then
+      [ "$quiet" = "quiet" ] || say "ERROR: :$port/$proto is held by pid $pid ($(holder_comm "$pid")), which does not match the rig $identity identity — NOT killing it and NOT trusting it as already up. Free the port or stop that process, then re-run." >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# holder_managed <identity> <port> <session>: 0 when the rig holder is
+# managed (tmux session present, or running under a systemd unit) —
+# i.e. "already up" is the managed service, not an orphan. Caller must
+# have verified identity first.
+holder_managed() {
+  local identity=$1 port=$2 session=$3 pid unit
+  if [ -n "$session" ] && tmux has-session -t "$session" 2>/dev/null; then return 0; fi
+  for pid in $(port_holders "$port" tcp); do
+    unit=$(holder_unit "$pid")
+    if [ -n "$unit" ]; then
+      say "$identity: holder pid $pid is managed by systemd unit $unit (no tmux session expected)"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# reclaim_orphan_port <identity> <port> [tcp|udp]
+# Grace-wait for the port to drop (a just-killed session's process may
+# still be exiting); if it stays up, verify every holder's identity
+# and signal ONLY the verified rig pids (TERM, then KILL after a
+# re-verify, so a recycled pid is never signalled). A non-rig holder
+# fails loudly and is never signalled. TURN binds both protocols, so
+# its reclaim calls this twice, once per protocol.
+# LT_RECLAIM_GRACE_TRIES overrides the grace loop (test harness).
+reclaim_orphan_port() {
+  local identity=$1 port="$2" proto="${3:-tcp}" j pid holders
   case "$proto" in
     tcp|udp) ;;
     *) say "ERROR: reclaim_orphan_port: bad proto '$proto'" >&2; return 1 ;;
   esac
   local up
   if [ "$proto" = "udp" ]; then up=udp_listening; else up=port_listening; fi
+  for j in $(seq 1 "${LT_RECLAIM_GRACE_TRIES:-20}"); do "$up" "$port" || return 0; sleep 0.5; done
+  "$up" "$port" || return 0
+  verify_rig_holder "$identity" "$port" "$proto" || return 1
+  holders=$(port_holders "$port" "$proto")
+  say "reclaim: :$port/$proto up but its session is gone (rig $identity orphan, pid(s):$holders) — reclaiming verified holder(s) only"
+  for pid in $holders; do kill "$pid" 2>/dev/null || true; done
   for j in $(seq 1 20); do "$up" "$port" || return 0; sleep 0.5; done
-  say "reclaim: :$port/$proto up but its session is gone (orphan) — reclaiming"
-  fuser -k "$port/$proto" 2>/dev/null || true
+  # Still up: KILL, but only pids that STILL verify as the rig
+  # identity (pid-reuse guard).
+  for pid in $(port_holders "$port" "$proto"); do
+    if rig_identity_matches "$identity" "$pid"; then kill -9 "$pid" 2>/dev/null || true; fi
+  done
   for j in $(seq 1 20); do "$up" "$port" || return 0; sleep 0.5; done
-  say "ERROR: orphan on :$port/$proto would not die" >&2
+  say "ERROR: rig $identity orphan on :$port/$proto would not die" >&2
   return 1
 }
-udp_listening()  { ss -lun 2>/dev/null | grep ":$1 " > /dev/null; }
+
 
 tmux_fresh() { # session, command-string — kill any stale session first.
   # A leftover session whose process died (e.g. a pane whose command was
@@ -237,9 +378,20 @@ wait_https_k() { # url, tries — same, self-signed fixture cert
 }
 
 ensure_appium() {
-  if curl -sf --max-time 3 http://127.0.0.1:4723/status > /dev/null 2>&1; then
-    say "appium: already up"
-    return 0
+  # M8 orphan probe: "already up" used to trust whatever answered on
+  # :4723. Now the holder must verify as the rig Appium; a rig orphan
+  # (session gone, not systemd-managed) is reclaimed and restarted
+  # managed; a non-rig holder fails loudly and is never killed.
+  if port_listening 4723; then
+    verify_rig_holder appium 4723 || return 1
+    if curl -sf --max-time 3 http://127.0.0.1:4723/status > /dev/null 2>&1 \
+       && holder_managed appium 4723 longtable-appium; then
+      say "appium: already up"
+      return 0
+    fi
+    say "appium: rig holder on :4723 is orphaned or not answering — reclaiming"
+    tmux kill-session -t longtable-appium 2>/dev/null || true
+    reclaim_orphan_port appium 4723 || return 1
   fi
   say "appium: starting (tmux longtable-appium)"
   tmux kill-session -t longtable-appium 2>/dev/null || true
@@ -253,9 +405,17 @@ ensure_appium() {
 
 ensure_fixture() {
   [ -f "$FIXTURE_CERTS/server.crt" ] || { say "ERROR: fixture certs missing: $FIXTURE_CERTS" >&2; return 1; }
-  if curl -sk --max-time 3 -o /dev/null -w "%{http_code}" "https://127.0.0.1:18443/recipe.html" 2>/dev/null | grep -q 200; then
-    say "https fixture: already up"
-    return 0
+  # M8 orphan probe, same shape as ensure_appium.
+  if port_listening 18443; then
+    verify_rig_holder fixture 18443 || return 1
+    if curl -sk --max-time 3 -o /dev/null -w "%{http_code}" "https://127.0.0.1:18443/recipe.html" 2>/dev/null | grep -q 200 \
+       && holder_managed fixture 18443 lt-fixture-https; then
+      say "https fixture: already up"
+      return 0
+    fi
+    say "https fixture: rig holder on :18443 is orphaned or not answering — reclaiming"
+    tmux kill-session -t lt-fixture-https 2>/dev/null || true
+    reclaim_orphan_port fixture 18443 || return 1
   fi
   say "https fixture: starting (tmux lt-fixture-https)"
   tmux kill-session -t lt-fixture-https 2>/dev/null || true
@@ -265,17 +425,18 @@ ensure_fixture() {
 
 ensure_signaling() {
   if port_listening 4444; then
-    if tmux has-session -t lt-signaling 2>/dev/null; then say "signaling: already up"; return 0; fi
+    # M8: the holder must verify as the rig signaling server before
+    # it is trusted OR reclaimed. A non-rig holder (the user's own
+    # dev server on :4444) fails loudly and is never killed.
+    verify_rig_holder signaling 4444 || return 1
+    if holder_managed signaling 4444 lt-signaling; then say "signaling: already up"; return 0; fi
     # Port up but no session: a previous run's node outlived its tmux
     # session (orphaned server socket) and still holds :4444. A bare
     # "already up" here would leave the next proof with no session to
     # kill (f93743f: proof-p2p failed 4/4 at the partition kill).
-    # Reclaim the port, then fall through and start a managed session.
+    # Reclaim the verified orphan, then start a managed session.
     say "signaling: port up but session gone (orphan) — reclaiming :4444"
-    fuser -k 4444/tcp 2>/dev/null || true
-    local j
-    for j in $(seq 1 20); do port_listening 4444 || break; sleep 0.5; done
-    if port_listening 4444; then say "ERROR: signaling orphan would not die" >&2; return 1; fi
+    reclaim_orphan_port signaling 4444 || return 1
   fi
   # The signaling server is a standalone subpackage (@longtable/signaling,
   # depends on `ws`). A cold box — or a checkout whose node_modules was
@@ -304,27 +465,28 @@ TURN_PORT="${TURN_PORT:-3478}"
 
 ensure_turn() {
   # Probe: UDP :$TURN_PORT listening (coturn binds TCP too, so check
-  # both) AND tmux session lt-turn present. "Orphan" for TURN means the
-  # port is up with no session AND a process owned by this user holds
-  # it (fuser sees only same-user sockets) — a rig turnserver that
-  # outlived its session. A port held by another user is FOREIGN, never
-  # an orphan: the system coturn (pid 1715, /etc/turnserver.conf,
-  # default :3478, since Oct17) holds :3478 and must never be killed.
-  # Foreign → loud warning, rig TURN unavailable, continue WITHOUT
-  # trusting it as "already up": the suite has passed for weeks with no
-  # rig TURN, so failing closed here would manufacture a red; resolving
-  # the port conflict (stop the foreign turnserver or move the rig port)
-  # is a separate decision, recorded in PROGRESS.md.
+  # both) AND tmux session lt-turn present. M8: "orphan" means the
+  # holder VERIFIES as the rig turnserver (rig config path or rig
+  # pidfile) with no session. Anything else is FOREIGN, never an
+  # orphan: the system coturn (its own config under /etc, default
+  # :3478) holds :3478 and must never be killed — and neither must a
+  # same-user non-rig process that happens to sit on the rig port
+  # (the old same-user check killed exactly that). Foreign → loud
+  # warning, rig TURN unavailable, continue WITHOUT trusting it as
+  # "already up": the suite has passed for weeks with no rig TURN, so
+  # failing closed here would manufacture a red; resolving the port
+  # conflict (stop the foreign holder or move the rig port) is a
+  # separate decision, recorded in PROGRESS.md.
   if udp_listening "$TURN_PORT" || port_listening "$TURN_PORT"; then
-    if tmux has-session -t lt-turn 2>/dev/null; then say "turn: already up"; return 0; fi
-    if fuser "$TURN_PORT/tcp" "$TURN_PORT/udp" >/dev/null 2>&1; then
-      say "turn: port up but session gone (orphan) — reclaiming :$TURN_PORT"
-      reclaim_orphan_port "$TURN_PORT" tcp || return 1
-      reclaim_orphan_port "$TURN_PORT" udp || return 1
+    if verify_rig_holder turn "$TURN_PORT" tcp quiet && verify_rig_holder turn "$TURN_PORT" udp quiet; then
+      if holder_managed turn "$TURN_PORT" lt-turn; then say "turn: already up"; return 0; fi
+      say "turn: port up but session gone (rig orphan) — reclaiming :$TURN_PORT"
+      reclaim_orphan_port turn "$TURN_PORT" tcp || return 1
+      reclaim_orphan_port turn "$TURN_PORT" udp || return 1
     else
       local rig_pid="none"
       [ -f "$TURN_PID" ] && rig_pid="$(cat "$TURN_PID" 2>/dev/null || echo none)"
-      say "turn: WARNING: :$TURN_PORT is held by a non-rig turnserver (rig pidfile: $rig_pid) — rig TURN unavailable, continuing without it. NOT reclaimed and NOT trusted as already up."
+      say "turn: WARNING: :$TURN_PORT is held by a non-rig process (rig pidfile: $rig_pid) — rig TURN unavailable, continuing without it. NOT reclaimed and NOT trusted as already up."
       return 0
     fi
   fi
@@ -404,8 +566,31 @@ ensure_testnet() {
     say "testnet: installing deps (npm ci in services/atproto-testnet)"
     (cd "$TESTNET_DIR" && npm ci --no-audit --no-fund) || { say "ERROR: testnet npm ci failed" >&2; return 1; }
   fi
-  if curl -sf --max-time 3 http://localhost:2583/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
-    say "testnet: already up"
+  # M8 orphan/identity probe: "already up" used to trust whatever
+  # answered describeServer on :2583. The holders of :2583 (PDS) and
+  # :2582 (PLC) must now verify as the rig testnet. Unlike the
+  # stateless services, a verified rig testnet is NOT reclaimed when
+  # its tmux session is absent: the standing testnet normally runs
+  # under a systemd user unit (no session expected), and even a true
+  # orphan holds the in-memory PLC whose DIDs the seed below verifies
+  # — killing it would wipe the PLC against persistent pds-data and
+  # manufacture the Wave 1 divergence. Identity-verified + answering
+  # is trusted, with its management state logged; a non-rig holder,
+  # or a rig holder that is up but not answering (wedged), fails
+  # loudly and is never killed by this script.
+  if port_listening 2583 || port_listening 2582; then
+    verify_rig_holder testnet 2583 || return 1
+    verify_rig_holder testnet 2582 || return 1
+    if curl -sf --max-time 3 http://localhost:2583/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
+      if holder_managed testnet 2583 lt-atproto; then
+        say "testnet: already up (identity verified)"
+      else
+        say "testnet: already up (identity verified; no tmux session or systemd unit — orphaned but stateful, NOT reclaimed; seed PLC check below is the guard)"
+      fi
+    else
+      say "ERROR: rig testnet holds :2583/:2582 but describeServer does not answer (wedged) — refusing to kill a stateful testnet automatically; restart it by hand (its PLC is in-memory, so a restart needs the reseed path)" >&2
+      return 1
+    fi
   else
     say "testnet: starting (tmux lt-atproto)"
     tmux kill-session -t lt-atproto 2>/dev/null || true
@@ -431,12 +616,16 @@ ensure_testnet() {
   # no session (the Nov13 proxy answered fine for 16 days with no
   # session to kill) — reclaim it and start a managed one. Same shape
   # as the tls-appview block below (Wave 8).
-  if curl -skf --max-time 3 https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
-    if tmux has-session -t lt-tls-pds 2>/dev/null; then
+  if port_listening 2584; then
+    # M8: verify identity before trusting or reclaiming (see signaling).
+    verify_rig_holder tls-pds 2584 || return 1
+    if curl -skf --max-time 3 https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer > /dev/null 2>&1 \
+       && holder_managed tls-pds 2584 lt-tls-pds; then
       say "tls-pds proxy: already up"
     else
-      say "tls-pds proxy: port up but session gone (orphan) — reclaiming :2584"
-      reclaim_orphan_port 2584 || return 1
+      say "tls-pds proxy: port up but session gone or not answering (orphan) — reclaiming :2584"
+      tmux kill-session -t lt-tls-pds 2>/dev/null || true
+      reclaim_orphan_port tls-pds 2584 || return 1
     fi
   fi
   if ! curl -skf --max-time 3 https://127.0.0.1:2584/xrpc/com.atproto.server.describeServer > /dev/null 2>&1; then
@@ -467,38 +656,49 @@ appview_fingerprint() {
 ensure_appview() {
   local fingerprint=""
   fingerprint=$(appview_fingerprint)
+  # M8: a holder on :3210 must verify as the rig AppView before it is
+  # trusted or bounced; a non-rig holder fails loudly, never killed.
+  if port_listening 3210; then verify_rig_holder appview 3210 || return 1; fi
   if curl -sf --max-time 3 http://localhost:3210/health > /dev/null 2>&1; then
     if [ "$TESTNET_STARTED" = "1" ]; then
       say "appview: testnet was restarted — bouncing appview so ingest reconnects to the fresh PDS"
       tmux kill-session -t lt-appview 2>/dev/null || true
-      reclaim_orphan_port 3210 || return 1
+      reclaim_orphan_port appview 3210 || return 1
     elif [ "$fingerprint" = "unknown" ]; then
       # Probe: /health answers AND tmux session lt-appview present.
       # "Orphan" for the AppView means /health answers with no session
       # (an orphan answers /health exactly like a managed one — the
       # signaling orphan proved that). Reclaim :3210 and fall through
       # to the start block below, which starts a managed session.
-      if tmux has-session -t lt-appview 2>/dev/null; then
+      if holder_managed appview 3210 lt-appview; then
         say "appview: already up (fingerprint unavailable — cannot check for appview/ changes)"
       else
         say "appview: port up but session gone (orphan) — reclaiming :3210"
-        reclaim_orphan_port 3210 || return 1
+        reclaim_orphan_port appview 3210 || return 1
       fi
     elif [ -f "$APPVIEW_FINGERPRINT_FILE" ] && [ "$(cat "$APPVIEW_FINGERPRINT_FILE")" != "$fingerprint" ]; then
       say "appview: appview/ changed since last start — bouncing appview + tls-appview proxy so the running code tracks main"
       tmux kill-session -t lt-appview 2>/dev/null || true
       tmux kill-session -t lt-tls-appview 2>/dev/null || true
-      reclaim_orphan_port 3210 || return 1
+      reclaim_orphan_port appview 3210 || return 1
     else
-      if tmux has-session -t lt-appview 2>/dev/null; then
+      if holder_managed appview 3210 lt-appview; then
         say "appview: already up"
       else
         say "appview: port up but session gone (orphan) — reclaiming :3210"
-        reclaim_orphan_port 3210 || return 1
+        reclaim_orphan_port appview 3210 || return 1
       fi
     fi
   fi
   if ! curl -sf --max-time 3 http://localhost:3210/health > /dev/null 2>&1; then
+    # Wedged rig holder (identity verified above, health failing):
+    # reclaim it so the managed start can bind. A non-rig holder
+    # already failed loudly at the gate above.
+    if port_listening 3210; then
+      say "appview: rig holder on :3210 not answering health — reclaiming"
+      tmux kill-session -t lt-appview 2>/dev/null || true
+      reclaim_orphan_port appview 3210 || return 1
+    fi
     say "appview: starting (tmux lt-appview)"
     # The AppView is a standalone subpackage (own package.json + lockfile).
     # Same cold-start gap as signaling/testnet: install deps when missing.
@@ -513,12 +713,16 @@ ensure_appview() {
       printf '%s\n' "$fingerprint" > "$APPVIEW_FINGERPRINT_FILE"
     fi
   fi
-  if curl -skf --max-time 3 https://127.0.0.1:3211/health > /dev/null 2>&1; then
-    if tmux has-session -t lt-tls-appview 2>/dev/null; then
+  if port_listening 3211; then
+    # M8: verify identity before trusting or reclaiming (see signaling).
+    verify_rig_holder tls-appview 3211 || return 1
+    if curl -skf --max-time 3 https://127.0.0.1:3211/health > /dev/null 2>&1 \
+       && holder_managed tls-appview 3211 lt-tls-appview; then
       say "tls-appview proxy: already up"
     else
-      say "tls-appview proxy: port up but session gone (orphan) — reclaiming :3211"
-      reclaim_orphan_port 3211 || return 1
+      say "tls-appview proxy: port up but session gone or not answering (orphan) — reclaiming :3211"
+      tmux kill-session -t lt-tls-appview 2>/dev/null || true
+      reclaim_orphan_port tls-appview 3211 || return 1
     fi
   fi
   if ! curl -skf --max-time 3 https://127.0.0.1:3211/health > /dev/null 2>&1; then
@@ -737,6 +941,15 @@ cd "$E2E_DIR"
 MODE="${1:-all}"
 case "$MODE" in
   __services)    ensure_services; exit $? ;;
+  # Internal test hooks (e2e/test-orphan-reclaim.sh): exercise the
+  # M8 identity-verified reclaim / holder verification on scratch
+  # ports without provisioning the fleet.
+  __reclaim-orphan)
+    [ $# -ge 3 ] || { say "usage: run-fleet.sh __reclaim-orphan <identity> <port> [tcp|udp]" >&2; exit 2; }
+    reclaim_orphan_port "$2" "$3" "${4:-tcp}"; exit $? ;;
+  __verify-holder)
+    [ $# -ge 3 ] || { say "usage: run-fleet.sh __verify-holder <identity> <port> [tcp|udp]" >&2; exit 2; }
+    verify_rig_holder "$2" "$3" "${4:-tcp}"; exit $? ;;
   __install-apk) install_apk_all; exit $? ;;
   __probe-all)   probe_all; exit $? ;;
   all)

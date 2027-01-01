@@ -14,9 +14,49 @@
 # Each entry names the audit finding that justifies it (2026-11-14
 # published-set audit); do not add an entry without a reason.
 #
+# L3 (2026-12-31 review): there are NO global (*) entries. The seven
+# former globals are scoped to the exact files a census of HEAD +
+# all history + commit/tag messages found containing each value
+# (2026-12-31 census; history files matched HEAD files for every
+# value, and no value appears in any commit subject, so release
+# notes need no exemption). messages.txt is the commit/tag message
+# scan file both the pipeline and the history scan build under that
+# name: values that legitimately appear in commit messages (above
+# all the DCO sign-off identity) are exempt there and only there.
+# A NEW file using one of these values fails the scan until a
+# deliberate file-scoped entry is added here — that review is the
+# point of the scoping.
+#
 # 10.0.2.2 — Android emulator host-loopback alias (audit b3). Same on
 # every machine; carries no information about the dev network.
-*	^10\.0\.2\.2$
+# L3 file-scoped to the census files (emulator-facing code, docs,
+# tests, the scanner's own mentions) + commit messages.
+README.md	^10\.0\.2\.2$
+ci/privacy-allowlist	^10\.0\.2\.2$
+ci/privacy-patterns	^10\.0\.2\.2$
+ci/privacy-scan.sh	^10\.0\.2\.2$
+e2e/README.md	^10\.0\.2\.2$
+e2e/fixtures/serve-https.py	^10\.0\.2\.2$
+e2e/probe-net.mjs	^10\.0\.2\.2$
+e2e/proof-hubfail.mjs	^10\.0\.2\.2$
+e2e/proof-keystore.mjs	^10\.0\.2\.2$
+e2e/proof-public.mjs	^10\.0\.2\.2$
+e2e/proof-thirdparty.mjs	^10\.0\.2\.2$
+e2e/run-fleet.sh	^10\.0\.2\.2$
+e2e/telemetry-audit.sh	^10\.0\.2\.2$
+e2e/test.mjs	^10\.0\.2\.2$
+hub/stranger-test.sh	^10\.0\.2\.2$
+services/atproto-testnet/README.md	^10\.0\.2\.2$
+services/atproto-testnet/tls-proxy.mjs	^10\.0\.2\.2$
+signaling/server.mjs	^10\.0\.2\.2$
+src/csp.ts	^10\.0\.2\.2$
+src/hubs/endpointUrls.ts	^10\.0\.2\.2$
+src/hubs/hubs.ts	^10\.0\.2\.2$
+src/p2p/share.ts	^10\.0\.2\.2$
+src/test/hubs.test.ts	^10\.0\.2\.2$
+src/test/wave4-client.test.ts	^10\.0\.2\.2$
+src/test/wave5b2.test.ts	^10\.0\.2\.2$
+messages.txt	^10\.0\.2\.2$
 # TURN deny-list ranges in hub/turn-config.mjs (audit b2; moved out
 # of hub/hub.mjs in Wave 3 M1 so deny-list generation is unit-tested).
 # IETF-reserved ranges, identical on every network; not the dev LAN.
@@ -59,25 +99,41 @@ e2e/run-fleet.sh	^192\.168\.255\.255$
 e2e/run-fleet.sh	^10\.0\.1\.255$
 e2e/run-fleet.sh	^10\.0\.3\.0$
 # GitHub SSH remote user@host. Public service endpoint, not a personal
-# email; appears in origin-URL handling.
-*	^git@github\.com$
+# email; appears in origin-URL handling. L3 file-scoped (census:
+# history-scan origin conversion + one commit message).
+ci/history-scan.sh	^git@github\.com$
+messages.txt	^git@github\.com$
 # Reserved example domain in the contribution template (audit c5).
-*	^.+@example\.org$
+# L3 file-scoped (census: CONTRIBUTING + commit messages).
+CONTRIBUTING.md	^.+@example\.org$
+messages.txt	^.+@example\.org$
 # Reserved .invalid domain (RFC 2606) in the Wave 6C tag-trigger harness
 # (2026-11-21): throwaway GPG test identities, never real addresses.
-*	^.+@example\.invalid$
+# L3 file-scoped (census: that harness only, no messages).
+ci/test-tag-trigger.sh	^.+@example\.invalid$
 # Upstream maintainer contact in lockfiles, not the user (audit c4).
-*package-lock.json	^i@izs\.me$
+# L3 tightened from *package-lock.json to the exact basename (suffix
+# matching covers lockfiles at any depth, so a future subpackage
+# lockfile is covered by design; a differently-named file is not).
+package-lock.json	^i@izs\.me$
 # Reserved test domain; seed fixtures are fake by construction (audit b9).
-*	^.+@test\.local$
+# L3 file-scoped (census: testnet seed + its README + commit messages).
+services/atproto-testnet/README.md	^.+@test\.local$
+services/atproto-testnet/seed.mjs	^.+@test\.local$
+messages.txt	^.+@test\.local$
 # The allow-list itself names the waflurgiooh hostname in its entries and comments; exempt its own mentions so the file does not trip the scan.
 ci/privacy-allowlist	^waflurgiooh$
 # DCO sign-off identity (M18, 2026-11-21): every commit message
-# carries "Signed-off-by: Crud <crudobi@proton.me>" — the public git
-# identity, already in every commit trailer in the public history.
-# The message scan would otherwise fail on every commit. Any OTHER
-# address in a message still fails the scan.
-*	^crudobi@proton\.me$
+# carries the public git identity in its Signed-off-by trailer,
+# already in every commit trailer in the public history. The
+# message scan would otherwise fail on every commit. Any OTHER
+# address in a message still fails the scan. L3 file-scoped
+# (census: messages.txt sign-offs + the three tree files naming the
+# public contact; no longer exempt in every file forever).
+messages.txt	^crudobi@proton\.me$
+TRADEMARKS.md	^crudobi@proton\.me$
+docs/privacy-policy.md	^crudobi@proton\.me$
+ci/privacy-allowlist	^crudobi@proton\.me$
 # Wave 5B2 test fixture (2026-11-21): isSafeEndpointUrl assertion
 # expecting false for a credential-embedded loopback URL. The
 # user:pass pair is a placeholder in a test, not a real credential;

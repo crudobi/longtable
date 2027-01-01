@@ -376,7 +376,10 @@ matches files below a directory. Both exist for the ops-dir pass
 below; `--exclude` applies in directory mode only, and `--rev` mode
 scans the whole tree. Generic greps use `-a` (N-L6): a binary file
 used to be skipped by the generic pass even when it held a PEM
-header after NUL bytes.
+header after NUL bytes. Directory mode classifies binary-class
+files by exact suffix (L2): disk images skipped, gzipped text logs
+decompress-streamed, archives/databases chunked-searched for
+secrets literals only — see the scanner header.
 
 ## Drift check + shared-lib pin (Sec L21)
 
@@ -560,13 +563,21 @@ audit of the secret holders:
   the debug bundle inlines the dev TURN credential at build time, so
   a kept-after-red worktree would re-dirty the pass on every run.
   The release gates remain the boundary for shipped artifacts.)
-  Also excluded, by user decision 2026-12-02:
-  binary disk images (`*.img*`), database files (`*.db`, `*.sqlite*`),
-  and compressed archives (`*.xz`, `*.gz`). `grep -a` treats a
-  newline-less binary as one giant line, so the 39G `sda2.img` drove
-  the scan to ~37-39G RSS and past the 60-min timeout on 2026-12-02.
-  A credential literal inside such a file is not detectable by `grep`
-  in any case; text logs remain scanned.
+  Binary-class files (user decision 2026-12-02, tightened L2
+  2026-12-31): `grep -a` treats a newline-less binary as one giant
+  line, so the 39G `sda2.img` drove the scan to ~37-39G RSS and past
+  the 60-min timeout on 2026-12-02. The scanner now classifies by
+  exact suffix itself instead of `--exclude` globs (the old `*.img*`
+  also excluded `notes.img.txt` and `*.img/` directories, `*.gz` hid
+  credentials in rotated text logs, and `*.zip`/`*.tar`/`*.apk`/
+  `*.aab` still went through `grep -a`): disk images
+  (`.img`/`.iso`/`.qcow2`/`.vmdk`/`.vdi`) are skipped, gzipped text
+  logs (`.log.gz` etc.) are decompress-streamed and scanned,
+  archives/databases get a bounded-memory chunked secrets search
+  (512MiB raw / 1GiB decompressed cap per file, over-cap skipped
+  with a note), and symlinked files are followed with each target
+  scanned once. See the `ci/privacy-scan.sh` header; fixture proof
+  in `ci/test-privacy-scan.sh`.
 - **Mode audit:** every holder present must be 0600; a holder with
   wider mode is dirty (the D3 logs were 0644). A missing holder is
   logged and skipped, not a leak.
