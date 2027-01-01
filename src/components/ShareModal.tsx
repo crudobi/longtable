@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { peerCount } from '../p2p/share'
+import { peerCount, sharePeerError } from '../p2p/share'
 import type { SharePayload } from '../p2p/share'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
@@ -13,13 +13,19 @@ interface Props {
 
 export function ShareModal({ payload, onClose, onStopSharing }: Props) {
   const [peers, setPeers] = useState(0)
+  // F1: a peer connection that could not be constructed is an error
+  // state, not an endless "waiting" state.
+  const [peerError, setPeerError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   useModalBehavior(dialogRef, onClose)
   const code = JSON.stringify(payload)
 
   useEffect(() => {
-    const update = () => setPeers(peerCount(payload.room))
+    const update = () => {
+      setPeers(peerCount(payload.room))
+      setPeerError(sharePeerError(payload.room))
+    }
     update()
     const t = setInterval(update, 2000)
     return () => clearInterval(t)
@@ -46,11 +52,17 @@ export function ShareModal({ payload, onClose, onStopSharing }: Props) {
         <div className="qr-wrap">
           <QRCode value={code} size={220} data-testid="share-qr" />
         </div>
-        <p className="muted">
-          {peers === 0
-            ? 'Waiting for your friend to join…'
-            : `${peers} friend${peers === 1 ? '' : 's'} connected`}
-        </p>
+        {peerError ? (
+          <p className="status error" data-testid="share-peer-error">
+            {peerError}
+          </p>
+        ) : (
+          <p className="muted">
+            {peers === 0
+              ? 'Waiting for your friend to join…'
+              : `${peers} friend${peers === 1 ? '' : 's'} connected`}
+          </p>
+        )}
         {payload.upgradedFromLegacy && (
           <p className="muted" data-testid="legacy-upgrade-note">
             This share has a new code — friends using the old code will need

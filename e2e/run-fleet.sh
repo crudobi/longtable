@@ -23,6 +23,11 @@
 #   e2e-gate, migration-proof, proof-p2p, proof-friends,
 #   proof-manual-sdp, proof-public, proof-thirdparty, proof-importer,
 #   proof-localapi, proof-hubfail
+#   (proof-release-pairing is CI-only: it asserts a release-config
+#   APK — hooks off, no dev TURN password — so it runs as its own
+#   pipeline stage after release-build, never in this `all` suite,
+#   which runs the proof build. `run proof-release-pairing` works
+#   manually against a release-config APK.)
 #   (proof-thirdparty consumes proof-public's seeded accounts + mimic
 #    record; proof-hubfail runs last because it rewrites the devices'
 #    hub configuration.)
@@ -586,6 +591,7 @@ proof_serials() {
     proof-friends)   echo "emulator-5554 emulator-5556 emulator-5558" ;;
     proof-hubfail)   echo "emulator-5554 emulator-5556" ;;
     proof-manual-sdp) echo "emulator-5554 emulator-5556" ;;
+    proof-release-pairing) echo "emulator-5554 emulator-5556" ;;
     *)               echo "emulator-5554" ;;
   esac
 }
@@ -594,6 +600,7 @@ proof_timeout() {
     proof-p2p)        echo 1500 ;;
     proof-friends)    echo 1800 ;;
     proof-manual-sdp) echo 1500 ;;
+    proof-release-pairing) echo 1500 ;;
     proof-public)     echo 1500 ;;
     proof-thirdparty) echo 1200 ;;
     proof-importer)   echo 900 ;;

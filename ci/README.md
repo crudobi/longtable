@@ -140,7 +140,18 @@ leaks into a build — and runs, in order:
     rebuilds the debug APK, and asserts the hooks are absent from
     the APK itself (`release_apk_hooks_clean`, L6). That artifact
     is what `publish` ships.
-19. `signed-release` — builds `bundleRelease` + `assembleRelease`
+19. `proof-release-pairing` — (F1, 2026-12-31 review) exercises
+    share-by-code pairing + live edit sync on the release-config APK
+    `release-build` just built, fresh app data, built-in default hub
+    present and untouched, real UI only (no debug hooks — asserted
+    absent in-device). Every other proof runs the proof build, whose
+    injected dev TURN password masked the credential-less default-hub
+    TURN entry that killed every peer connection in release builds;
+    this stage is the regression gate. Runs while the fleet is still
+    up, before `signed-release`/`publish`, so a pairing failure
+    blocks shipping. Deliberately not in `run-fleet.sh`'s `all`
+    suite, which runs the proof build.
+20. `signed-release` — builds `bundleRelease` + `assembleRelease`
     signed with the ops-dir upload keystore (`key.properties` beside
     the keystore, never in the repo), then verifies: `apksigner
     verify`, a signer pin (the release APK's signer-certificate
@@ -159,13 +170,13 @@ leaks into a build — and runs, in order:
     Tag a commit (e.g. `v0.1.0`) and push commit + tag together to
     cut a signed release — or tag an already-processed commit, which
     the tag path unit re-runs for the tag (see "Tagging a release").
-20. `publish` — copies the debug APK to the published location in the
+21. `publish` — copies the debug APK to the published location in the
     builds dir (`longtable-debug.apk`); when the signed-release stage
     published, also copies `longtable-release.aab` +
     `longtable-release.apk` (+ `longtable-release-mapping.txt` when
     produced — currently not, `minifyEnabled false`) with `.sha256`
     sidecars. Copies are atomic (`.tmp` + rename).
-21. `github-release` — creates a GitHub Release for the tag (A5)
+22. `github-release` — creates a GitHub Release for the tag (A5)
     with the signed `longtable-release.aab` +
     `longtable-release.apk` and their `.sha256` sidecars,
     changelog from `git log` since the previous tag. The generated
@@ -188,7 +199,7 @@ leaks into a build — and runs, in order:
     `post-publish-verify` failure or a kill between publish and
     recording (Wave 1 H7). If the existing release's assets DIFFER,
     the stage fails closed; never overwrites or deletes one.
-22. `post-publish-verify` — re-downloads the GitHub Release assets
+23. `post-publish-verify` — re-downloads the GitHub Release assets
     (`gh release download`, retried 3x) and checks each downloaded
     file against its downloaded `.sha256` sidecar AND against the
     local published file. Runs ONLY when this run published a GitHub

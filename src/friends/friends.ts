@@ -49,6 +49,12 @@ import {
 import { base64ToU8, u8ToBase64, u8ToHex, utf8ToU8 } from '../identity/codec'
 import { getOrCreateDoc, getRepo, type YjsStore } from '../store/repo'
 import { getActiveHub, getIceServers, getSignalingUrls } from '../hubs/hubs'
+import {
+  assertIceServersUsable,
+  clearPeerError,
+  peerErrorFor,
+  recordPeerError,
+} from '../p2p/peerConnection'
 import type { WebrtcProvider as WebrtcProviderType } from 'y-webrtc'
 
 export const FRIENDS_KEY = 'longtable:friends'
@@ -642,12 +648,19 @@ async function connectEphemeral(
   doc: Y.Doc,
   signaling: string,
 ): Promise<WebrtcProviderType> {
+  const iceServers = getIceServers()
+  // F1: prove the ICE config constructs before pairing starts.
+  // y-webrtc swallows the constructor rejection into a silent
+  // announce loop, so without this the pairing UI waited out the
+  // full timeout with no error. The throw reaches FriendsPanel,
+  // which shows it as a plain-language error immediately.
+  assertIceServersUsable(iceServers)
   const { WebrtcProvider } = await loadWebrtc()
   return new WebrtcProvider(room, doc, {
     // Rendezvous on the invite's signaling AND every configured hub, so
     // pairing succeeds as long as both sides share one live hub (Phase 4).
     signaling: getSignalingUrls(signaling),
-    peerOpts: { config: { iceServers: getIceServers() } },
+    peerOpts: { config: { iceServers } },
   })
 }
 
@@ -868,16 +881,28 @@ export async function joinFriendChannel(
   const inFlight = joiningChannels.get(friend.did)
   if (inFlight) return inFlight
   const joining = (async () => {
-    const { WebrtcProvider } = await loadWebrtc()
-    const provider = new WebrtcProvider(channelRoomFor(friend), doc, {
-      // The friend's recorded signaling first, then every configured hub:
-      // the channel re-rendezvous on any live hub after a hub death.
-      signaling: getSignalingUrls(friend.signaling),
-      password: friend.pairSecret,
-      peerOpts: { config: { iceServers: getIceServers() } },
-    })
-    channelProviders.set(friend.did, provider)
-    return doc
+    const iceServers = getIceServers()
+    try {
+      // F1: same pre-flight as pairing — a channel that cannot
+      // construct a peer connection records a visible error for the
+      // Friends UI instead of silently never syncing (rejoin on
+      // launch has no awaiting caller to show it to).
+      assertIceServersUsable(iceServers)
+      const { WebrtcProvider } = await loadWebrtc()
+      const provider = new WebrtcProvider(channelRoomFor(friend), doc, {
+        // The friend's recorded signaling first, then every configured hub:
+        // the channel re-rendezvous on any live hub after a hub death.
+        signaling: getSignalingUrls(friend.signaling),
+        password: friend.pairSecret,
+        peerOpts: { config: { iceServers } },
+      })
+      channelProviders.set(friend.did, provider)
+      clearPeerError(channelRoomFor(friend))
+      return doc
+    } catch (e) {
+      recordPeerError(channelRoomFor(friend), e)
+      throw e
+    }
   })()
   joiningChannels.set(friend.did, joining)
   try {
@@ -899,6 +924,8 @@ export async function getChannelDoc(
 
 /** Stop syncing with a friend (used on unfriend). Local data is kept. */
 export function disconnectFriendChannel(friendDid: string): void {
+  const friend = getFriend(friendDid)
+  if (friend) clearPeerError(channelRoomFor(friend))
   const provider = channelProviders.get(friendDid)
   if (provider) {
     provider.destroy()
@@ -909,6 +936,16 @@ export function disconnectFriendChannel(friendDid: string): void {
 /** Whether this device currently holds a live provider for a friend's channel. */
 export function hasFriendChannelProvider(friendDid: string): boolean {
   return channelProviders.has(friendDid)
+}
+
+/**
+ * The peer-connection error recorded for a friend's channel, if its
+ * last join failed to construct a peer connection (F1). The Friends
+ * UI shows this instead of silently never syncing; a successful
+ * (re)join or disconnecting the channel clears it.
+ */
+export function friendChannelPeerError(friend: FriendRecord): string | null {
+  return peerErrorFor(channelRoomFor(friend))
 }
 
 /**
