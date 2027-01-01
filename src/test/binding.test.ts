@@ -752,3 +752,105 @@ describe('device pins (trust-on-first-use)', () => {
     expect(devicePinState(pins, ACCT, author.did)).toBe('new')
   })
 })
+
+// F6 (2026-12-31 review): ordered PLC directories — hub-local first,
+// public only for authors the hub PLC does not know.
+describe('F6: hub-local PLC is asked before the public directory', () => {
+  const HUB_PLC = 'http://localhost:2582'
+
+  function plcRouter(opts: {
+    hubPlc: 'ok' | '404' | 'down'
+    publicPlc: 'ok' | '404'
+    bindings: Map<string, unknown>
+  }) {
+    const calls: string[] = []
+    const json = (obj: unknown, status = 200) =>
+      new Response(JSON.stringify(obj), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    const didDoc = () =>
+      json({
+        id: ACCT,
+        service: [
+          {
+            id: '#atproto_pds',
+            type: 'AtprotoPersonalDataServer',
+            serviceEndpoint: PDS_URL,
+          },
+        ],
+      })
+    const fetchFn = async (url: string): Promise<Response> => {
+      calls.push(url)
+      if (url.startsWith(`${HUB_PLC}/`)) {
+        if (opts.hubPlc === 'down') throw new Error('connect ECONNREFUSED')
+        return opts.hubPlc === 'ok' ? didDoc() : json({ error: 'not found' }, 404)
+      }
+      if (url.startsWith(`${PLC_URL}/`)) {
+        return opts.publicPlc === 'ok' ? didDoc() : json({ error: 'not found' }, 404)
+      }
+      if (url.includes('com.atproto.repo.getRecord')) {
+        const rkey = new URL(url).searchParams.get('rkey')
+        const binding = rkey ? opts.bindings.get(rkey) : undefined
+        if (!binding) return json({ error: 'RecordNotFound' }, 400)
+        return json({
+          uri: `at://${ACCT}/kitchen.longtable.pubkey/${rkey}`,
+          cid: 'bafybinding',
+          value: binding,
+        })
+      }
+      throw new Error(`unexpected fetch URL in mock: ${url}`)
+    }
+    return { fetchFn, calls }
+  }
+
+  it('hub PLC knows the author: public directory is never queried', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn, calls } = plcRouter({
+      hubPlc: 'ok',
+      publicPlc: 'ok',
+      bindings: await bindingsFor(identity),
+    })
+    const binding = await fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+      plcUrls: [HUB_PLC, PLC_URL],
+      authorPdsUrl: OTHER_PDS_URL,
+    })
+    expect(binding.deviceDid).toBe(identity.did)
+    expect(calls.some((u) => u.startsWith(`${HUB_PLC}/`))).toBe(true)
+    expect(calls.some((u) => u.startsWith(`${PLC_URL}/`))).toBe(false)
+  })
+
+  it('hub PLC does not know the author: falls back to the public directory', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn, calls } = plcRouter({
+      hubPlc: '404',
+      publicPlc: 'ok',
+      bindings: await bindingsFor(identity),
+    })
+    const binding = await fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+      plcUrls: [HUB_PLC, PLC_URL],
+    })
+    expect(binding.deviceDid).toBe(identity.did)
+    const hubIdx = calls.findIndex((u) => u.startsWith(`${HUB_PLC}/`))
+    const pubIdx = calls.findIndex((u) => u.startsWith(`${PLC_URL}/`))
+    expect(hubIdx).toBeGreaterThanOrEqual(0)
+    expect(pubIdx).toBeGreaterThan(hubIdx)
+  })
+
+  it('hub PLC down + public no-pds: binding-unknown, hint not consulted', async () => {
+    const identity = await identityFromSeed(SEED)
+    const { fetchFn, calls } = plcRouter({
+      hubPlc: 'down',
+      publicPlc: '404',
+      bindings: await bindingsFor(identity),
+    })
+    const reason = await rejectionReason(
+      fetchAuthorBinding(ACCT, identity.did, fetchFn, {
+        plcUrls: [HUB_PLC, PLC_URL],
+        authorPdsUrl: PDS_URL,
+      }),
+    )
+    expect(reason).toBe('binding-unknown')
+    expect(calls.some((u) => u.includes('getRecord'))).toBe(false)
+  })
+})

@@ -16,6 +16,7 @@ import {
   type PublicSearchResult,
 } from '../public/discover'
 import { getActiveHub, getUserConfiguredHub } from '../hubs/hubs'
+import { DEFAULT_PLC_URL } from '../public/binding'
 import { friendlyError } from '../friendlyError'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
@@ -216,8 +217,13 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
       // first — the viewer's own PDS URL is only a fallback hint when
       // PLC yields no PDS (see binding.ts). Authors on another PDS
       // are resolved through PLC inside fetchPublicRecipe.
+      // F6: when the active hub carries its own PLC URL, it is asked
+      // FIRST and the public directory only for authors it does not
+      // know — hub-local author DIDs are not leaked to plc.directory.
+      const hub = getActiveHub()
       const rec = await fetchPublicRecipe(url, r.did, r.rkey, undefined, {
-        authorPdsUrl: loadSession()?.pdsUrl || getActiveHub().pdsUrl,
+        authorPdsUrl: loadSession()?.pdsUrl || hub.pdsUrl,
+        plcUrls: hub.plcUrl ? [hub.plcUrl, DEFAULT_PLC_URL] : undefined,
       })
       // Sec N-D / rel L8 (defense-in-depth — fetchPublicRecipe already
       // rejects an envelope mismatch): never display a record whose
@@ -249,8 +255,10 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
       const input = await publicRecordToInput(
         rec,
         async (cid, blob) => {
+          const hub = getActiveHub()
           const bytes = await fetchAuthorPhotoBytes(rec.did, cid, undefined, {
-            authorPdsUrl: loadSession()?.pdsUrl || getActiveHub().pdsUrl,
+            authorPdsUrl: loadSession()?.pdsUrl || hub.pdsUrl,
+            plcUrls: hub.plcUrl ? [hub.plcUrl, DEFAULT_PLC_URL] : undefined,
           })
           return blobBytesToDataUrl(bytes, blob)
         },

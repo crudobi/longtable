@@ -44,6 +44,15 @@ export interface HubConfig {
   appviewUrl: string
   /** Default PDS base URL offered at publishing sign-in */
   pdsUrl: string
+  /**
+   * PLC directory base URL for this hub's PDS (optional, F6
+   * 2026-12-31 review). When set, Discover binding verification
+   * resolves author DID documents against THIS PLC first and only
+   * falls back to the public plc.directory for authors it does not
+   * know — opening a public recipe from a hub-local author no longer
+   * leaks that author's DID lookup to a third party.
+   */
+  plcUrl?: string
 }
 
 export const HUBS_KEY = 'longtable:hubs:v1'
@@ -142,6 +151,10 @@ export const DEFAULT_HUB: HubConfig = {
   turnCredential: DEV_TURN_PASSWORD,
   appviewUrl: 'http://localhost:3210',
   pdsUrl: 'http://localhost:2583',
+  // The dev rig's PLC sits beside its PDS (2582/2583); carrying it
+  // here means even the seeded hub resolves hub-local authors
+  // locally first (F6).
+  plcUrl: 'http://localhost:2582',
 }
 
 /**
@@ -232,7 +245,8 @@ function isHubConfig(o: unknown): o is HubConfig {
     typeof h.name === 'string' &&
     typeof h.signalingUrl === 'string' && !!h.signalingUrl &&
     typeof h.appviewUrl === 'string' && !!h.appviewUrl &&
-    typeof h.pdsUrl === 'string' && !!h.pdsUrl
+    typeof h.pdsUrl === 'string' && !!h.pdsUrl &&
+    (h.plcUrl === undefined || (typeof h.plcUrl === 'string' && !!h.plcUrl))
   )
 }
 
@@ -329,7 +343,8 @@ export function getUserConfiguredHub(
   if (
     hub.appviewUrl !== DEFAULT_HUB.appviewUrl ||
     hub.pdsUrl !== DEFAULT_HUB.pdsUrl ||
-    hub.signalingUrl !== DEFAULT_HUB.signalingUrl
+    hub.signalingUrl !== DEFAULT_HUB.signalingUrl ||
+    hub.plcUrl !== DEFAULT_HUB.plcUrl
   ) {
     return hub
   }
@@ -357,6 +372,7 @@ function assertHubUrls(hub: HubConfig): void {
   assertSafeWsUrl(hub.signalingUrl, 'Signaling URL')
   assertSafeHttpUrl(hub.appviewUrl, 'Discovery (AppView) URL')
   assertSafeHttpUrl(hub.pdsUrl, 'Publishing (PDS) URL')
+  if (hub.plcUrl) assertSafeHttpUrl(hub.plcUrl, 'PLC URL')
 }
 
 /** Add a hub; returns it (with its generated id). Does not activate it. */
@@ -386,9 +402,9 @@ export function addHub(
  * Parse a hub invite link (Wave 7, U-M12): one link carrying all six
  * hub fields, so adding a hub is a paste instead of six hand-typed
  * fields:
- *   longtable://hub?name=…&signaling=wss://…&turn=turn:…&turnUser=…&turnPass=…&appview=https://…&pds=https://…
+ *   longtable://hub?name=…&signaling=wss://…&turn=turn:…&turnUser=…&turnPass=…&appview=https://…&pds=https://…&plc=https://…
  * Only name/signaling/appview/pds are required (the same four the
- * manual form requires); TURN fields are optional. Throws a plain
+ * manual form requires); TURN and PLC fields are optional. Throws a plain
  * Error when the text is not a hub invite link or a required field is
  * missing. URL safety (no plaintext to a non-local host) is enforced
  * later, by addHub — parsing alone never writes.
@@ -416,6 +432,7 @@ export function parseHubInviteLink(text: string): Omit<HubConfig, 'id'> {
   const turn = q.get('turn')?.trim() || undefined
   const turnUser = q.get('turnUser')?.trim() || undefined
   const turnPass = q.get('turnPass') || undefined
+  const plc = q.get('plc')?.trim() || undefined
   return {
     name,
     signalingUrl: signaling,
@@ -426,6 +443,7 @@ export function parseHubInviteLink(text: string): Omit<HubConfig, 'id'> {
     ...(turnPass ? { turnCredential: turnPass } : {}),
     appviewUrl: appview,
     pdsUrl: pds,
+    ...(plc ? { plcUrl: plc } : {}),
   }
 }
 

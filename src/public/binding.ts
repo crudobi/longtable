@@ -278,10 +278,44 @@ export type AuthorPdsResolution =
 export async function resolveAuthorPdsUrl(
   accountDid: string,
   fetchFn: FetchFn,
-  plcUrl: string = DEFAULT_PLC_URL,
+  plcUrl: string | string[] = DEFAULT_PLC_URL,
 ): Promise<string | null> {
-  const res = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, plcUrl)
+  const res = await resolveViaPlcList(accountDid, fetchFn, plcUrlList(plcUrl, undefined))
   return res.status === 'ok' ? res.url : null
+}
+
+/**
+ * F6 (2026-12-31 review): ordered PLC directories. A hub that runs
+ * its own PDS+PLC carries its PLC URL in the hub config; clients
+ * pass [hubPlc, publicPlc] so a hub-local author's DID document is
+ * resolved locally first and the public plc.directory is only asked
+ * about authors the hub PLC does not know — no author-DID lookup
+ * leaks to a third party for hub-local authors. Resolution walks
+ * the list in order: the first PLC that names a PDS is the
+ * authority; 'no-pds' falls through to the next; if none names a
+ * PDS but any was inconclusive, the result is 'unavailable'
+ * (fail-closed semantics preserved — see fetchAuthorBinding).
+ */
+async function resolveViaPlcList(
+  accountDid: string,
+  fetchFn: FetchFn,
+  plcUrls: string[],
+): Promise<AuthorPdsResolution> {
+  let sawUnavailable = false
+  for (const plcUrl of plcUrls) {
+    const res = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, plcUrl)
+    if (res.status === 'ok') return res
+    if (res.status === 'unavailable') sawUnavailable = true
+  }
+  return sawUnavailable ? { status: 'unavailable' } : { status: 'no-pds' }
+}
+
+function plcUrlList(
+  plcUrl: string | string[] | undefined,
+  plcUrls: string[] | undefined,
+): string[] {
+  const list = plcUrls ?? (plcUrl === undefined ? [DEFAULT_PLC_URL] : [plcUrl].flat())
+  return [...new Set(list.map((u) => trimSlash(u)).filter(Boolean))]
 }
 
 /**
@@ -357,6 +391,11 @@ export async function resolveAuthorPdsUrlDetailed(
 export interface FetchAuthorBindingOptions {
   /** PLC directory base URL (default https://plc.directory). */
   plcUrl?: string
+  /**
+   * Ordered PLC directories to try (F6): hub-local PLC first, public
+   * directory last. Takes precedence over plcUrl when set.
+   */
+  plcUrls?: string[]
   /**
    * Fallback PDS to try when PLC yields no PDS for the author — the
    * viewer's own PDS URL (testnet / single-PDS deployments). It is
@@ -483,7 +522,11 @@ export async function fetchAuthorBinding(
   fetchFn: FetchFn,
   options: FetchAuthorBindingOptions = {},
 ): Promise<VerifiedBinding> {
-  const plc = await resolveAuthorPdsUrlDetailed(accountDid, fetchFn, options.plcUrl)
+  const plc = await resolveViaPlcList(
+    accountDid,
+    fetchFn,
+    plcUrlList(options.plcUrl, options.plcUrls),
+  )
   if (plc.status === 'ok') {
     // PLC named the author's PDS: it is the only authority. The hint
     // is irrelevant here — if it names the same PDS it is the same

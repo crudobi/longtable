@@ -494,6 +494,8 @@ export async function verifyPublicRecipe(
 export interface FetchPublicRecipeOptions {
   /** PLC directory base URL (default https://plc.directory). */
   plcUrl?: string
+  /** Ordered PLC directories, hub-local first (F6; see binding.ts). */
+  plcUrls?: string[]
   /** Fallback PDS for the binding when PLC yields no PDS (see
    * FetchAuthorBindingOptions — never consulted when PLC resolved one). */
   authorPdsUrl?: string
@@ -645,6 +647,7 @@ export async function fetchPublicRecipe(
     try {
       binding = await fetchAuthorBinding(full.did, full.deviceDid, boundedFetch, {
         plcUrl: options.plcUrl,
+        plcUrls: options.plcUrls,
         authorPdsUrl: options.authorPdsUrl,
       })
     } catch (e) {
@@ -746,6 +749,8 @@ export interface FetchAuthorPhotoOptions {
   authorPdsUrl?: string
   /** PLC directory base URL (default https://plc.directory). */
   plcUrl?: string
+  /** Ordered PLC directories, hub-local first (F6; see binding.ts). */
+  plcUrls?: string[]
 }
 
 /**
@@ -811,7 +816,11 @@ export async function fetchAuthorPhotoBytes(
     const bytes = await tryCandidate(hint)
     if (bytes) return bytes
   }
-  const resolved = await resolveAuthorPdsUrl(authorDid, fetchFn, options.plcUrl)
+  const resolved = await resolveAuthorPdsUrl(
+    authorDid,
+    fetchFn,
+    options.plcUrls ?? options.plcUrl,
+  )
   if (resolved && resolved !== hint) {
     const bytes = await tryCandidate(resolved)
     if (bytes) return bytes
