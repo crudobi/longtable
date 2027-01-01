@@ -254,13 +254,15 @@ do_scanner_fresh() {
 # files, the next timer run FAILS until the fleet is reinstalled from
 # the new main — that is the gate working, not a false alarm.
 #   hub/hub.mjs          -> <hub>/hub.mjs (packed hub.mjs at hub root)
+#   hub/turn-config.mjs  -> <hub>/turn-config.mjs (hub root; hub.mjs
+#                           imports it — M1 deny-list generation)
 #   hub/web-server.mjs   -> <hub>/web-server.mjs (hub root)
 #   signaling/server.mjs -> <hub>/signaling/server.mjs
 #   appview/ingest.mjs   -> <hub>/appview/ingest.mjs
 do_fleet_freshness() {
   local hub pair repo deployed
   for hub in hub-a hub-b; do
-    for pair in "hub/hub.mjs:hub.mjs" "hub/web-server.mjs:web-server.mjs" "signaling/server.mjs:signaling/server.mjs" "appview/ingest.mjs:appview/ingest.mjs"; do
+    for pair in "hub/hub.mjs:hub.mjs" "hub/turn-config.mjs:turn-config.mjs" "hub/web-server.mjs:web-server.mjs" "signaling/server.mjs:signaling/server.mjs" "appview/ingest.mjs:appview/ingest.mjs"; do
       repo="${pair%%:*}"; deployed="${pair##*:}"
       [ -f "$WT/$repo" ] || { ci_say "fleet-freshness: $WT/$repo missing"; return 1; }
       [ -f "$ROOT/hubs/$hub/$deployed" ] || { ci_say "fleet-freshness: $ROOT/hubs/$hub/$deployed missing — reinstall the fleet"; return 1; }
@@ -669,6 +671,23 @@ release_artifacts_clean() {
 # its unit tests cover ingest filtering, verify-then-index and FTS5
 # search. Runs in the pristine worktree like every other stage.
 do_appview()   { (cd "$WT/appview" && npm ci --no-audit --no-fund && npm test); }
+# F4 (2026-12-31 review): the AppView live-testnet e2e
+# (appview/e2e/appview.e2e.mjs) rotted against ingest S16 because no
+# CI stage ran it — appview-tests is unit-only and needs no testnet.
+# It now runs as its own stage AFTER fleet-provision (the testnet +
+# seed accounts are up; ensure_services seeded them) and after the
+# emulator proofs, so its publish/delete traffic in the seeded
+# accounts cannot disturb proof-public/proof-thirdparty. It starts
+# its own in-process AppView on a dedicated port (3219: the fleet
+# TLS proxy holds the script's 3211 default) against the fleet
+# testnet (PDS :2583 / PLC :2582) with LT_ROOT pointing at the real
+# ops accounts file. Deps are already installed in $WT/appview by
+# the appview-tests stage. Retried in place like the other proofs
+# (retry_proof): the gate is the script passing in full.
+do_appview_e2e() {
+  retry_proof appview-e2e env LT_ROOT="$ROOT" APPVIEW_E2E_PORT=3219 \
+    bash -c 'cd "$1/appview" && npm run test:e2e' _ "$WT"
+}
 do_capsync()   { (cd "$WT" && npx cap sync android); }
 do_apk()       { (cd "$WT/android" && ./gradlew assembleDebug --console=plain); }
 # The e2e harness is box infrastructure and runs from the repo checkout
@@ -1188,6 +1207,7 @@ run_one() {
     ci_stage proof-importer  do_proof proof-importer &&
     ci_stage proof-localapi  do_proof proof-localapi &&
     ci_stage proof-hubfail   do_proof proof-hubfail &&
+    ci_stage appview-e2e     do_appview_e2e &&
     ci_stage release-build   do_release_build &&
     ci_stage proof-release-pairing do_proof_release_pairing &&
     ci_stage signed-release  do_signed_release &&

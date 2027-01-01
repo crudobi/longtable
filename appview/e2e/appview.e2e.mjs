@@ -7,7 +7,9 @@
  * accounts at <LT_ROOT>/ops/longtable-atproto/accounts.json
  * ({author:{handle,password,did}, attacker:{handle,password,did}}).
  *
- * Flow: start the AppView in-process on :3211 with a temp DB -> author
+ * Flow: start the AppView in-process (APPVIEW_E2E_PORT, default 3211;
+ * CI uses a dedicated port because the fleet TLS proxy holds 3211)
+ * with a temp DB -> author
  * publishes a device-signed recipe (binding first) -> poll search until
  * the firehose->verify->index path surfaces it (latency printed) ->
  * /recipe/ + /search must carry deviceDid/deviceSignature/deviceKey ->
@@ -155,6 +157,22 @@ function signedRecipeRecord(device, accountDid, name, longtableId, ingredients) 
   }
 }
 
+// F4 (2026-12-31 review): publish exactly like the app does —
+// putRecord at rkey === longtableId. Ingest S16 rejects any record
+// whose rkey is not its longtableId (the device signature binds the
+// id, not the rkey), so the old createRecord sites (server-minted
+// TID rkey) were all dropped as rkey-longtableId-mismatch and this
+// script timed out. Every recipe publish goes through here.
+async function publishRecipe(agent, account, record) {
+  const res = await agent.com.atproto.repo.putRecord({
+    repo: account.did,
+    collection: COLLECTION,
+    rkey: record.longtableId,
+    record,
+  })
+  return { uri: res.data.uri, rkey: record.longtableId }
+}
+
 async function main() {
   // Gate: testnet must be up.
   try {
@@ -192,13 +210,13 @@ async function main() {
     const authorDevice = makeDevice()
     await publishBinding(authorAgent, author, authorDevice)
     const t0 = Date.now()
-    const created = await authorAgent.com.atproto.repo.createRecord({
-      repo: author.did,
-      collection: COLLECTION,
-      record: signedRecipeRecord(authorDevice, author.did, 'AppView Borscht', 'e2e-borscht-author', ['3 beets', '1 onion']),
-    })
-    authorUri = created.data.uri
-    authorRkey = authorUri.split('/').pop()
+    const created = await publishRecipe(
+      authorAgent,
+      author,
+      signedRecipeRecord(authorDevice, author.did, 'AppView Borscht', 'e2e-borscht-author', ['3 beets', '1 onion']),
+    )
+    authorUri = created.uri
+    authorRkey = created.rkey
     console.log(`author published ${authorUri}`)
 
     const found = await waitFor('author recipe in /search?q=Borscht', async () => {
@@ -245,12 +263,12 @@ async function main() {
     // searchable, each under its own deviceDid/deviceKey.
     const authorDevice2 = makeDevice()
     await publishBinding(authorAgent, author, authorDevice2)
-    const createdSecond = await authorAgent.com.atproto.repo.createRecord({
-      repo: author.did,
-      collection: COLLECTION,
-      record: signedRecipeRecord(authorDevice2, author.did, 'AppView Borscht Two', 'e2e-borscht-author-2', ['1 beet', '1 potato']),
-    })
-    const authorUri2 = createdSecond.data.uri
+    const createdSecond = await publishRecipe(
+      authorAgent,
+      author,
+      signedRecipeRecord(authorDevice2, author.did, 'AppView Borscht Two', 'e2e-borscht-author-2', ['1 beet', '1 potato']),
+    )
+    const authorUri2 = createdSecond.uri
     console.log(`author second device published ${authorUri2}`)
     const bothDevices = await waitFor('both author-device recipes in search', async () => {
       const s = await getJson('/search?q=Borscht')
@@ -270,13 +288,13 @@ async function main() {
     const attackerAgent = await login(attacker)
     const attackerDevice = makeDevice()
     await publishBinding(attackerAgent, attacker, attackerDevice)
-    const created2 = await attackerAgent.com.atproto.repo.createRecord({
-      repo: attacker.did,
-      collection: COLLECTION,
-      record: signedRecipeRecord(attackerDevice, attacker.did, 'AppView Borscht', 'e2e-borscht-attacker', ['2 beets', '1 carrot']),
-    })
-    attackerUri = created2.data.uri
-    attackerRkey = attackerUri.split('/').pop()
+    const created2 = await publishRecipe(
+      attackerAgent,
+      attacker,
+      signedRecipeRecord(attackerDevice, attacker.did, 'AppView Borscht', 'e2e-borscht-attacker', ['2 beets', '1 carrot']),
+    )
+    attackerUri = created2.uri
+    attackerRkey = created2.rkey
     console.log(`attacker published ${attackerUri}`)
 
     const both = await waitFor('both recipes in search', async () => {
@@ -327,17 +345,19 @@ async function main() {
       collection: COLLECTION,
       rkey: authorRkey,
     })
+    // The tampered copy needs its OWN longtableId (rkey === longtableId
+    // under S16; reusing the genuine id would overwrite the genuine
+    // record). The copied deviceSignature was made over the genuine
+    // id + content hash, so it fails verification for this record on
+    // both counts — still a signature rejection, never indexed.
     const tampered = {
       ...genuineRec.data.value,
+      longtableId: 'e2e-borscht-tampered',
       ingredients: [...genuineRec.data.value.ingredients, '1 cup motor oil'],
     }
-    const tamperedCreated = await authorAgent.com.atproto.repo.createRecord({
-      repo: author.did,
-      collection: COLLECTION,
-      record: tampered,
-    })
-    const tamperedRkey = tamperedCreated.data.uri.split('/').pop()
-    console.log(`author published tampered record ${tamperedCreated.data.uri} (genuine signature, altered ingredients)`)
+    const tamperedCreated = await publishRecipe(authorAgent, author, tampered)
+    const tamperedRkey = tamperedCreated.rkey
+    console.log(`author published tampered record ${tamperedCreated.uri} (genuine signature, altered ingredients)`)
     const tamperRejected = await waitFor('tampered record rejected (stats.signatureRejected increases)', async () => {
       const s = await getJson('/stats')
       return s.signatureRejected > (statsBeforeTamper.signatureRejected ?? 0) ? s : null
@@ -391,7 +411,7 @@ async function main() {
         limit: 100,
       })
       for (const rec of listed.data.records) {
-        if (rec.value?.name === 'AppView Borscht') {
+        if (typeof rec.value?.name === 'string' && rec.value.name.startsWith('AppView Borscht')) {
           await authorAgent.com.atproto.repo.deleteRecord({
             repo: author.did,
             collection: COLLECTION,
