@@ -3,7 +3,6 @@
  * Each describe pins one finding's fix. Fixtures are synthetic; no
  * network (fetch is stubbed), no real secrets.
  */
-// @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 import {
   fetchRemotePhotos,
@@ -180,5 +179,71 @@ describe('F2: endpoint validation and CSP agree on loopback forms', () => {
     // TLS stays open for user-configured hubs/PDS/AppView/PLC.
     expect(CSP).toContain('https:')
     expect(CSP).toContain('wss:')
+  })
+})
+
+import { identityFromSeed } from '../identity/identity'
+import {
+  buildMyHello,
+  createFriendInvite,
+  HELLO_MAX_AGE_MS,
+  INVITE_TTL_MS,
+  pairIdFor,
+  parseFriendInvite,
+  verifyPeerHello,
+} from '../friends/friends'
+
+describe('L7: invite/hello replay', () => {
+  it('mints a 128-bit pairing room', async () => {
+    const me = await identityFromSeed(new Uint8Array(32).fill(41))
+    const invite = await createFriendInvite(me, 'Olga', 'wss://hub.example:4444')
+    expect(invite.room).toMatch(/^longtable-pair-[0-9a-f]{32}$/)
+    expect(parseFriendInvite(JSON.stringify(invite)).room).toBe(invite.room)
+  })
+
+  it('refuses no-expiry and far-future-expiry invites', async () => {
+    const me = await identityFromSeed(new Uint8Array(32).fill(42))
+    const invite = await createFriendInvite(me, 'Olga', 'wss://hub.example:4444')
+    const noExpiry = { ...invite, createdAt: undefined, expiresAt: undefined }
+    expect(() => parseFriendInvite(JSON.stringify(noExpiry))).toThrow(/no expiry/)
+    const farFuture = {
+      ...invite,
+      expiresAt: new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString(),
+    }
+    expect(() => parseFriendInvite(JSON.stringify(farFuture))).toThrow(/not a valid/)
+    const expired = {
+      ...invite,
+      createdAt: new Date(Date.now() - INVITE_TTL_MS - 60000).toISOString(),
+      expiresAt: new Date(Date.now() - 60000).toISOString(),
+    }
+    expect(() => parseFriendInvite(JSON.stringify(expired))).toThrow(/expired/)
+  })
+
+  it('refuses a plaintext remote signaling URL in an invite', async () => {
+    const me = await identityFromSeed(new Uint8Array(32).fill(43))
+    const invite = await createFriendInvite(me, 'Olga', 'ws://attacker.example:4444')
+    expect(() => parseFriendInvite(JSON.stringify(invite))).toThrow(/unsafe signaling/)
+  })
+
+  it('accepts a fresh hello and refuses its replay after the window', async () => {
+    const me = await identityFromSeed(new Uint8Array(32).fill(44))
+    const invite = await createFriendInvite(me, 'Olga', 'wss://hub.example:4444')
+    const pairId = await pairIdFor(invite.pairSecret)
+    const hello = await buildMyHello(me, 'Olga', invite.room, pairId)
+    const ctx = { room: invite.room, pairId, expectedPeerDid: me.did }
+    expect((await verifyPeerHello(hello, ctx)).ok).toBe(true)
+    // Same genuine hello, judged after the freshness window: replay.
+    const replayed = await verifyPeerHello(hello, {
+      ...ctx,
+      nowMs: Date.now() + HELLO_MAX_AGE_MS + 1000,
+    })
+    expect(replayed.ok).toBe(false)
+    if (!replayed.ok) expect(replayed.reason).toMatch(/stale/)
+    // Re-dating the captured hello breaks its signature.
+    const redated = { ...hello, issuedAt: Date.now() }
+    expect((await verifyPeerHello(redated, ctx)).ok).toBe(false)
+    // Stripping the timestamp cannot downgrade it to a legacy hello.
+    const stripped = { ...hello, issuedAt: undefined, nonce: undefined }
+    expect((await verifyPeerHello(stripped, ctx)).ok).toBe(false)
   })
 })

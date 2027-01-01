@@ -112,7 +112,7 @@ describe('friend records + invites', () => {
     const invite = await createFriendInvite(me, 'Olga')
     const parsed = parseFriendInvite(JSON.stringify(invite))
     expect(parsed.did).toBe(me.did)
-    expect(parsed.room).toMatch(/^longtable-pair-[0-9a-f]{16}$/)
+    expect(parsed.room).toMatch(/^longtable-pair-[0-9a-f]{32}$/) // L7: 128-bit room
     // Both sides derive the same pairId from the invite's secret.
     expect(await pairIdFor(parsed.pairSecret)).toBe(await pairIdFor(invite.pairSecret))
   })
