@@ -449,3 +449,76 @@ test('Sec L15: WEB_TLS_CERT set-but-missing refuses to start (no silent plain HT
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+// L10 (2026-12-31 review) — symlink escape, cache discipline, and
+// malformed percent-encoding on the static host.
+test('L10: symlink inside WEB_ROOT cannot escape it; in-root symlink still serves', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'longtable-web-symlink-'))
+  const root = path.join(tmp, 'app')
+  const outside = path.join(tmp, 'outside')
+  fs.mkdirSync(root, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(root, 'index.html'), '<h1>app shell</h1>\n')
+  fs.writeFileSync(path.join(root, 'real.js'), 'console.log("real");\n')
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'SYMLINK-MARKER must never be served\n')
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'escape.txt'))
+  fs.symlinkSync(path.join(root, 'real.js'), path.join(root, 'alias.js'))
+  const port = freshWebPort()
+  const child = spawnWeb(port, { WEB_ROOT: root })
+  try {
+    await waitForWebUp(port)
+    const escape = await rawGetPort(port, '/escape.txt')
+    assert.equal(escape.status, 403, 'symlink escaping WEB_ROOT must be 403')
+    assert.doesNotMatch(escape.body, /SYMLINK-MARKER/)
+    const alias = await rawGetPort(port, '/alias.js')
+    assert.equal(alias.status, 200, 'symlink staying inside WEB_ROOT still serves')
+    assert.match(alias.body, /console\.log/)
+  } finally {
+    await stopWeb(child)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('L10: only hashed assets get immutable year cache; shell/sw/manifest revalidate', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'longtable-web-cache-'))
+  const root = path.join(tmp, 'app')
+  fs.mkdirSync(path.join(root, 'assets'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'index.html'), '<h1>app shell</h1>\n')
+  fs.writeFileSync(path.join(root, 'sw.js'), '// service worker\n')
+  fs.writeFileSync(path.join(root, 'manifest.webmanifest'), '{}\n')
+  fs.writeFileSync(path.join(root, 'assets', 'index-AbC12345.js'), 'console.log(1);\n')
+  const port = freshWebPort()
+  const child = spawnWeb(port, { WEB_ROOT: root })
+  try {
+    await waitForWebUp(port)
+    for (const p of ['/', '/index.html', '/sw.js', '/manifest.webmanifest']) {
+      const res = await rawGetPort(port, p)
+      assert.equal(res.status, 200, p)
+      assert.equal(res.headers['cache-control'], 'no-cache', `${p} must revalidate`)
+    }
+    const hashed = await rawGetPort(port, '/assets/index-AbC12345.js')
+    assert.equal(hashed.status, 200)
+    assert.equal(hashed.headers['cache-control'], 'public, max-age=31536000, immutable')
+  } finally {
+    await stopWeb(child)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('L10: malformed percent-encoding is a 400, not a 500', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'longtable-web-encoding-'))
+  const root = path.join(tmp, 'app')
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(path.join(root, 'index.html'), '<h1>app shell</h1>\n')
+  const port = freshWebPort()
+  const child = spawnWeb(port, { WEB_ROOT: root })
+  try {
+    await waitForWebUp(port)
+    const res = await rawGetPort(port, '/%E0%A4%A')
+    assert.equal(res.status, 400)
+    assert.equal(child.exitCode, null, 'server stays up after malformed encoding')
+  } finally {
+    await stopWeb(child)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

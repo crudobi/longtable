@@ -46,11 +46,13 @@ Edit `hub.conf.json`. The fields that matter:
 | `name` | Any label for your hub. |
 | `dataDir` | The ONE directory where all hub state lives (index DB, media cache, PDS data, TLS, logs). Default `./data`. |
 | `publicHost` | The hostname/IP clients use to reach this machine. Shown in the endpoint summary. |
+| `bindHost` | Optional listen address for the web/signaling/AppView/TURN children (default `null` = all interfaces). See "Network exposure" — the managed PDS/PLC and TLS proxies still bind all interfaces. |
 | `web.port` | Serves the Longtable web app (default 8080). |
 | `web.tls` | `true` serves the web app over HTTPS with the hub's own certificate (same cert as signaling); `false` (default) serves plain HTTP. The hub's cert is normally self-signed, so browsers warn on it — for a public deployment bring a CA cert via `tls.cert`/`tls.key`. Every response carries `nosniff`, `SAMEORIGIN` framing, `no-referrer`, and a `frame-ancestors 'self'` CSP, and error responses are generic (no error strings leak to clients). |
 | `signaling.port` | y-webrtc signaling over wss (default 4444). |
 | `turn.password` | Optional. If unset (or left at a placeholder), the hub **generates** a strong password on first start and stores it in `data/turn-password.txt` (0600). The value is never printed — the start output gives only its length and the file path, because hub stdout goes to `data/hub.log` (0600). Clients need the matching username/password configured in their hub entry; read the value from `data/turn-password.txt`. See "Rotating the TURN password" below. |
 | `turn.externalIp` | Your public IP, if the hub is behind NAT and clients connect from elsewhere. |
+| `turn.allowEmulatorSubnet` | Dev/CI only, default `false`. When `true`, the TURN deny list is split around the Android-emulator subnet (10.0.2/24) so the relay can proxy emulator-to-emulator. **Leave it off in production**: on a LAN numbered inside that /24, enabling it lets anyone holding the shared TURN credential relay to internal hosts there. The hub logs a warning at startup while it is on. |
 | `appview.port` | Public-recipe search API (default 3210). |
 | `pds.enabled` | Run the bundled managed PDS (default `true`). See the honest note below. |
 | `tls.san` | SubjectAltName for the auto-generated self-signed cert, e.g. `"IP:203.0.113.7,DNS:hub.example.org"`. Set this to how clients reach the hub. |
@@ -59,10 +61,13 @@ Edit `hub.conf.json`. The fields that matter:
 
 A note on the TURN relay: its credentials are shared with every client
 of your hub by design, so the generated coturn config refuses to relay
-toward loopback, private (RFC1918), CGNAT, link-local, multicast,
-benchmarking, and reserved addresses — the relay can carry traffic
-between your hub's users, but it cannot be used to reach your LAN or
-the hub host itself. The relay is also capped: at most 100 concurrent
+toward loopback, private (RFC1918 — all of 10/8, 172.16/12 and
+192.168/16, with no exceptions by default), CGNAT, link-local,
+multicast, benchmarking, and reserved addresses — the relay can carry
+traffic between your hub's users, but it cannot be used to reach your
+LAN or the hub host itself. The one opt-in exception is
+`turn.allowEmulatorSubnet` (above), a dev/CI rig setting that is off
+unless your config explicitly turns it on. The relay is also capped: at most 100 concurrent
 allocations in total (`total-quota`/`user-quota`), 1 MiB/s per session
 (`max-bps`) and 50 MiB/s of relay capacity overall (`bps-capacity`) —
 so one abusive client cannot take the relay or the host's uplink
@@ -72,6 +77,24 @@ too.
 
 If a default port is already taken on your machine, change it here —
 every component's port is configurable.
+
+## Network exposure
+
+Hub children bind **all interfaces** by default — including when
+`publicHost` is `localhost`. That is the normal hub shape (clients are
+on other devices), but it means a hub started on a laptop for a quick
+test is reachable from the LAN on every hub port, not only from
+loopback; the supervisor logs a warning in exactly that configuration.
+Setting `"bindHost": "127.0.0.1"` (or a specific LAN address) pins the
+web, signaling, AppView and TURN listeners to that address. It is a
+reduction, not a loopback-only guarantee: the bundled managed PDS/PLC
+and the TLS proxies take no bind option and still listen on all
+interfaces, so for a truly private hub also firewall the hub ports
+(or set `pds.enabled: false` and `tls.proxies: null` and bind the
+rest). Never expose a hub port to the internet without understanding
+which component answers on it — signaling has no authentication (see
+`signaling/PROTOCOL.md`), and the TURN credential is shared with every
+client by design.
 
 Then:
 
@@ -102,7 +125,14 @@ password, and `data/accounts.json` should be treated as a secret.
 
 In Longtable: **Hubs → Add hub**, and enter the values `./longtable-hub
 status` printed (signaling wss URL, TURN URL + username/password,
-AppView URL, PDS URL). Adding a hub makes it the active one; you can
+AppView URL, PDS URL). If your hub runs the bundled PDS, also enter
+its **PLC URL** (printed as `PLC:` at startup) in the hub's optional
+PLC field — or include `plc=<url>` in a hub invite link. Clients then
+resolve your hub's authors' DID documents against your hub's PLC
+first instead of asking the public plc.directory, so opening a public
+recipe from a hub-local author does not leak that author's DID lookup
+to a third party. Authors your PLC does not know still resolve via
+the public directory. Adding a hub makes it the active one; you can
 switch between hubs at any time — switching never loses data, because no
 user data lives on a hub.
 
@@ -199,6 +229,15 @@ a proxy answering with the wrong backend does not read as ready).
   software, but its PLC directory keeps registrations in memory:
   accounts and DIDs vanish when the hub restarts (PDS repo data persists
   under `dataDir/pds`). That is fine for a home hub or a community pilot.
+  One sharp edge follows: after a restart the persisted PDS still
+  accepts logins for accounts whose DIDs the fresh PLC no longer
+  knows, and nothing indexes (the AppView cannot resolve the author).
+  `seed.mjs` now detects exactly that divergence — it verifies the PLC
+  knows each seeded DID and fails loudly, naming the remedy, instead
+  of reporting success. The remedy is to preserve the old `dataDir/pds`
+  aside, restart the hub with a fresh PDS data dir, and re-seed; there
+  is no safe in-place re-registration of a DID whose PLC genesis the
+  seed does not hold.
   For production, run a real PDS (e.g. the standard `pds` deployment),
   set `pds.enabled` to `false`, set `appview.pdsUrl` / `appview.plcUrl`
   to it, and give clients its URL in their hub entry.
