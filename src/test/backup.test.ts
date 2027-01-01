@@ -683,7 +683,13 @@ describe('encrypted backup', () => {
     expect(listed.map((s) => s.id).sort()).toEqual([...p.recipeIds].sort())
   })
 
-  it('a manifest that disagrees with the recipes is refused before the wipe', async () => {
+  // F5 (2026-12-31 review): this test runs ~6 Argon2id MODERATE
+  // derivations (create + decrypt + 2x create/restore), measured at
+  // 68-96% of the default 5s budget unloaded — it flakes under load
+  // without asserting anything weaker. The production KDF params
+  // are part of what it exercises, so the margin fix is the
+  // timeout, not cheaper test params.
+  it('a manifest that disagrees with the recipes is refused before the wipe', { timeout: 30_000 }, async () => {
     const p = await populate()
     const plain = await collectBackup(p.repo, p.kv, await getOrCreateIdentity(p.kv))
     const fileText = await createEncryptedBackup(plain, PASS)
