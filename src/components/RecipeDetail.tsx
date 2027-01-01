@@ -33,6 +33,9 @@ interface Props {
    * Absent = not shared by code; no indicator is shown.
    */
   sharedRoom?: string
+  /** Cook mode entered/left (U-M2): App suppresses non-critical
+   * banners while cooking so they don't bury the recipe. */
+  onCookingChange?: (cooking: boolean) => void
 }
 
 function formatMinutes(min?: number): string {
@@ -50,6 +53,7 @@ export function RecipeDetail({
   onOpenPublishSettings,
   friendsShareCount = 0,
   sharedRoom,
+  onCookingChange,
 }: Props) {
   const tier: VisibilityTier = recipe.visibility ?? 'private'
   // U-H3: live peer count for the P2P share, same 2 s poll as the
@@ -70,6 +74,11 @@ export function RecipeDetail({
     return () => clearInterval(t)
   }, [sharedRoom])
   const [cooking, setCooking] = useState(false)
+  useEffect(() => {
+    onCookingChange?.(cooking)
+    return () => onCookingChange?.(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cooking])
   // Wave 7 (H11 / U-H4): cook mode replaces the detail view while
   // cooking - same recipe, step by step, tap to advance.
   if (cooking) {
@@ -113,7 +122,9 @@ export function RecipeDetail({
 
       {recipe.visibility === 'friends-only' && (
         <p className="badge" data-testid="visibility-badge">
-          Friends-only — encrypted for chosen friends
+          {friendsShareCount > 0
+            ? 'Friends-only — encrypted for chosen friends'
+            : 'Friends-only — no friends chosen yet, so nobody else can read it'}
         </p>
       )}
       {recipe.visibility === 'public' && (
@@ -181,6 +192,15 @@ export function RecipeDetail({
             </button>
           )}
         </div>
+      )}
+
+      {sharedRoom && tier === 'private' && (
+        <p className="muted" data-testid="share-visibility-note">
+          The visibility tier is Private (not published, not shared with
+          friends) — but this recipe is also shared by code, so anyone
+          with the code can copy it and sync edits while sharing is on.
+          Stop sharing to end that.
+        </p>
       )}
 
       <div className="times">
