@@ -16,6 +16,7 @@ import {
   getActiveHub,
   getIceServers,
   getSignalingUrls,
+  getUserConfiguredHub,
   legacyMatchHash,
   listHubs,
   migrateLegacyDefaultHub,
@@ -409,8 +410,45 @@ describe('hub registry', () => {
 // F6 (2026-12-31 review): hub config carries a PLC URL so Discover
 // resolves hub-local authors locally first.
 describe('F6: hub PLC URL', () => {
-  it('default hub carries the dev rig PLC beside its PDS', () => {
-    expect(DEFAULT_HUB.plcUrl).toBe('http://localhost:2582')
+  it('seeded placeholder hub claims no PLC', () => {
+    // Wave 3 follow-up: a seeded localhost PLC is unreachable from
+    // Android (localhost is the device/emulator itself) and made
+    // Discover verification inconclusive for every author the
+    // public directory does not know. A PLC belongs to a hub the
+    // user configured, never to the placeholder.
+    expect(DEFAULT_HUB.plcUrl).toBeUndefined()
+    expect(getUserConfiguredHub(memKv())).toBeNull()
+  })
+
+  it('persisted seeded PLC on the untouched default hub is healed away', () => {
+    const kv = memKv({
+      [HUBS_KEY]: JSON.stringify({
+        hubs: [{ ...DEFAULT_HUB, plcUrl: 'http://localhost:2582' }],
+        activeId: DEFAULT_HUB.id,
+      }),
+    })
+    expect(listHubs(kv)[0].plcUrl).toBeUndefined()
+    expect(getUserConfiguredHub(kv)).toBeNull()
+    // The heal is persisted, not just applied in memory.
+    const stored = JSON.parse(kv.map.get(HUBS_KEY)!)
+    expect(stored.hubs[0].plcUrl).toBeUndefined()
+  })
+
+  it('a default hub the user edited keeps its PLC URL as configured', () => {
+    const kv = memKv({
+      [HUBS_KEY]: JSON.stringify({
+        hubs: [
+          {
+            ...DEFAULT_HUB,
+            appviewUrl: 'https://hub.example:3211',
+            plcUrl: 'http://localhost:2582',
+          },
+        ],
+        activeId: DEFAULT_HUB.id,
+      }),
+    })
+    expect(listHubs(kv)[0].plcUrl).toBe('http://localhost:2582')
+    expect(getUserConfiguredHub(kv)?.plcUrl).toBe('http://localhost:2582')
   })
 
   it('invite link plc param round-trips; absent stays absent', () => {

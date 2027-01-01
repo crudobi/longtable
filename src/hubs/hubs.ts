@@ -151,10 +151,20 @@ export const DEFAULT_HUB: HubConfig = {
   turnCredential: DEV_TURN_PASSWORD,
   appviewUrl: 'http://localhost:3210',
   pdsUrl: 'http://localhost:2583',
-  // The dev rig's PLC sits beside its PDS (2582/2583); carrying it
-  // here means even the seeded hub resolves hub-local authors
-  // locally first (F6).
-  plcUrl: 'http://localhost:2582',
+  // No plcUrl on the seeded placeholder (Wave 3 follow-up): this hub
+  // is not a configured discovery service (U-M5), and a seeded
+  // http://localhost:2582 PLC is actively harmful on Android, where
+  // localhost is the device/emulator itself — the rig PLC is
+  // unreachable there, so every Discover open of an author the
+  // public directory does not know (testnet / hub-local authors)
+  // became inconclusive ('binding-unknown') and the session-PDS
+  // hint fallback that previously verified them was never
+  // consulted. Even reachable, the rig PLC's DID documents name
+  // http://localhost:2583 as the PDS, equally unreachable from the
+  // emulator. A PLC is a property of a hub the user actually
+  // configured (invite link or Hub settings, F6); the placeholder
+  // claims none. Persisted registries seeded with the old value
+  // are healed by stripSeededPlcUrl below.
 }
 
 /**
@@ -218,6 +228,39 @@ export function migrateLegacyDefaultHub(
   if (wasActive) {
     reg.activeId = DEFAULT_HUB_ID
   }
+  return true
+}
+
+/**
+ * The PLC URL Wave 3 briefly seeded on the default hub. Recognized
+ * here only so persisted registries carrying that exact seeded
+ * shape can be healed (see stripSeededPlcUrl); it is not a value
+ * any hub should be seeded with again.
+ */
+const SEEDED_PLC_URL = 'http://localhost:2582'
+
+/**
+ * Heal a persisted default hub still carrying the Wave 3 seeded
+ * PLC URL (Wave 3 follow-up): an entry with the default id, the
+ * seeded plcUrl, and every other endpoint still at its default is
+ * the untouched placeholder, so the plcUrl came from seeding, not
+ * from the user — drop it, restoring the placeholder to claiming
+ * no PLC (see DEFAULT_HUB). An entry the user edited (any endpoint
+ * moved off its default) keeps its plcUrl exactly as configured:
+ * at that point the PLC is part of a hub they chose. Returns true
+ * when anything changed.
+ */
+function stripSeededPlcUrl(reg: HubRegistry): boolean {
+  const hub = reg.hubs.find((h) => h.id === DEFAULT_HUB_ID)
+  if (!hub || hub.plcUrl !== SEEDED_PLC_URL) return false
+  if (
+    hub.appviewUrl !== DEFAULT_HUB.appviewUrl ||
+    hub.pdsUrl !== DEFAULT_HUB.pdsUrl ||
+    hub.signalingUrl !== DEFAULT_HUB.signalingUrl
+  ) {
+    return false
+  }
+  delete hub.plcUrl
   return true
 }
 
@@ -290,7 +333,9 @@ function loadRegistry(kv: KeyValueStore): HubRegistry {
     return { hubs: [{ ...DEFAULT_HUB }], activeId: DEFAULT_HUB_ID }
   }
   const clean: HubRegistry = { hubs, activeId: reg.activeId }
-  if (migrateLegacyDefaultHub(clean)) saveRegistry(clean, kv)
+  const migrated = migrateLegacyDefaultHub(clean)
+  const stripped = stripSeededPlcUrl(clean)
+  if (migrated || stripped) saveRegistry(clean, kv)
   if (!clean.hubs.some((h) => h.id === clean.activeId)) {
     clean.activeId = clean.hubs[0].id
   }
