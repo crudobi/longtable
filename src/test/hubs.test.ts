@@ -252,12 +252,15 @@ describe('hub registry', () => {
   it('builds ICE servers from ALL hubs, primary first (TURN redundancy)', () => {
     const kv = memKv()
     const hubB = addHub({ ...HUB_B }, kv)
-    // Primary = hub B: its STUN/TURN lead, the default hub's follow.
+    // Primary = hub B: its STUN/TURN lead, the default hub's STUN
+    // follows. The default hub's TURN entry is absent: test builds
+    // inject no dev TURN password, so it is credential-less and
+    // getIceServers must skip it (F1 — emitting it made browsers
+    // throw from the RTCPeerConnection constructor).
     expect(getIceServers(hubB, kv)).toEqual([
       { urls: 'stun:hub-b.example:3478' },
       { urls: 'turn:hub-b.example:3478', username: 'u', credential: 'p' },
       { urls: 'stun:10.0.2.2:3478' },
-      { urls: 'turn:10.0.2.2:3478', username: 'longtable' },
     ])
     // No primary: active hub first (the default hub is active here).
     expect(getIceServers(undefined, kv)[0]).toEqual({ urls: 'stun:10.0.2.2:3478' })
@@ -275,6 +278,102 @@ describe('hub registry', () => {
       [HUBS_KEY]: JSON.stringify({ hubs: [{ ...bare }], activeId: 'bare' }),
     })
     expect(getIceServers(undefined, kv2)).toEqual([])
+  })
+
+  // F1 (2026-12-31 review, Critical): a TURN entry lacking a username
+  // OR a credential must never be emitted — browsers throw
+  // InvalidAccessError from the RTCPeerConnection constructor for the
+  // whole configuration, killing every peer connection. This covers
+  // the seeded default hub in release builds (TURN URL + username, no
+  // credential by design) and any user-added / invite-imported hub in
+  // the same shape.
+  it('skips credential-less TURN entries, keeps STUN and complete TURN (F1)', () => {
+    const base: HubConfig = {
+      id: 'h',
+      name: 'H',
+      signalingUrl: 'wss://h.example:4444',
+      stunUrl: 'stun:h.example:3478',
+      turnUrl: 'turn:h.example:3478',
+      appviewUrl: 'https://h.example:3211',
+      pdsUrl: 'https://h.example:2584',
+    }
+    const kvFor = (hub: HubConfig) =>
+      memKv({
+        [HUBS_KEY]: JSON.stringify({ hubs: [hub], activeId: hub.id }),
+      })
+    // TURN URL + username, no credential (the release default hub).
+    expect(
+      getIceServers(undefined, kvFor({ ...base, turnUsername: 'u' })),
+    ).toEqual([{ urls: 'stun:h.example:3478' }])
+    // TURN URL + credential, no username.
+    expect(
+      getIceServers(undefined, kvFor({ ...base, turnCredential: 'p' })),
+    ).toEqual([{ urls: 'stun:h.example:3478' }])
+    // TURN URL alone; empty/blank username counts as missing.
+    expect(getIceServers(undefined, kvFor({ ...base }))).toEqual([
+      { urls: 'stun:h.example:3478' },
+    ])
+    expect(
+      getIceServers(
+        undefined,
+        kvFor({ ...base, turnUsername: '  ', turnCredential: 'p' }),
+      ),
+    ).toEqual([{ urls: 'stun:h.example:3478' }])
+    expect(
+      getIceServers(
+        undefined,
+        kvFor({ ...base, turnUsername: 'u', turnCredential: '' }),
+      ),
+    ).toEqual([{ urls: 'stun:h.example:3478' }])
+    // Both fields present: TURN is kept, with its credentials.
+    expect(
+      getIceServers(
+        undefined,
+        kvFor({ ...base, turnUsername: 'u', turnCredential: 'p' }),
+      ),
+    ).toEqual([
+      { urls: 'stun:h.example:3478' },
+      { urls: 'turn:h.example:3478', username: 'u', credential: 'p' },
+    ])
+    // The seeded default hub alone (release shape: no injected dev
+    // TURN password in test builds) yields STUN only.
+    expect(getIceServers(undefined, memKv())).toEqual([
+      { urls: DEFAULT_HUB.stunUrl },
+    ])
+  })
+
+  it('mixed hubs: a credential-less TURN does not poison or shadow a complete one (F1)', () => {
+    const kv = memKv()
+    // A proper hub sharing the default hub's TURN endpoint, WITH
+    // credentials — the realistic add-a-hub configuration from the
+    // review. The default hub is active (first), so its
+    // credential-less entry is seen first: it must be skipped
+    // without claiming the URL, or the complete entry would be
+    // deduplicated away and no TURN relay would remain.
+    addHub(
+      {
+        name: 'Proper hub',
+        signalingUrl: 'wss://proper.example:4444',
+        stunUrl: DEFAULT_HUB.stunUrl,
+        turnUrl: DEFAULT_HUB.turnUrl,
+        turnUsername: 'u',
+        turnCredential: 'p',
+        appviewUrl: 'https://proper.example:3211',
+        pdsUrl: 'https://proper.example:2584',
+      },
+      kv,
+    )
+    expect(getIceServers(undefined, kv)).toEqual([
+      { urls: DEFAULT_HUB.stunUrl },
+      { urls: DEFAULT_HUB.turnUrl, username: 'u', credential: 'p' },
+    ])
+    // Every emitted TURN entry carries both fields, in any order.
+    for (const s of getIceServers(undefined, kv)) {
+      if (String(s.urls).startsWith('turn')) {
+        expect(s.username).toBeTruthy()
+        expect(s.credential).toBeTruthy()
+      }
+    }
   })
 
   it('rendezvous list: primary first, then all hubs, deduplicated', () => {

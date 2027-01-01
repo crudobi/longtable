@@ -25,7 +25,12 @@
 # window.__ltFriends/__ltPublic. After every proof passes, the
 # release-build stage rebuilds the web bundle WITHOUT the flag, asserts
 # the hook strings are absent from the bundle, re-syncs and rebuilds
-# the APK — and THAT artifact is what publish ships.
+# the APK — and THAT artifact is what publish ships. The
+# proof-release-pairing stage then exercises pairing on that exact
+# release-config APK (F1: the proof build's injected dev TURN
+# password once masked a credential-less TURN entry that killed
+# every peer connection in release builds; absence checks alone
+# never exercised pairing).
 #
 # Signed release (A4): after release-build, the signed-release stage
 # builds bundleRelease + assembleRelease signed with the ops-dir
@@ -735,6 +740,16 @@ do_fleet_provision() {
 do_proof() { # proof-name — retried in place on failure (Rel L8, see retry_proof)
   retry_proof "$1" env APK="$WT/$APK_REL" LT_FLEET_NO_LOCK=1 LT_ROOT="$ROOT" "$WT/e2e/run-fleet.sh" run "$1"
 }
+# F1 release-config pairing proof: runs AFTER release-build, against
+# the release-config APK that stage just rebuilt (hooks off, no dev
+# TURN password injected), while the fleet is still up (teardown runs
+# after the stage chain). Fresh app data on both emulators, built-in
+# default hub present and untouched, share-by-code pairing + live
+# edit sync through the real UI. This is the stage whose absence let
+# F1 ship: every other proof runs the proof build, where the
+# injected dev TURN password made the credential-less default-hub
+# TURN entry constructible.
+do_proof_release_pairing() { do_proof proof-release-pairing; }
 do_fleet_teardown() {
   LT_FLEET_NO_LOCK=1 LT_ROOT="$ROOT" "$WT/e2e/run-fleet.sh" teardown
 }
@@ -1174,6 +1189,7 @@ run_one() {
     ci_stage proof-localapi  do_proof proof-localapi &&
     ci_stage proof-hubfail   do_proof proof-hubfail &&
     ci_stage release-build   do_release_build &&
+    ci_stage proof-release-pairing do_proof_release_pairing &&
     ci_stage signed-release  do_signed_release &&
     ci_stage publish         do_publish &&
     ci_stage github-release  do_github_release &&

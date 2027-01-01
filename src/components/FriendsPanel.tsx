@@ -3,6 +3,7 @@ import QRCode from 'react-qr-code'
 import type { Identity } from '../identity/identity'
 import {
   createFriendInvite,
+  friendChannelPeerError,
   getFriend,
   joinFriendChannel,
   listFriends,
@@ -54,6 +55,9 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   const [joinCode, setJoinCode] = useState('')
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // F1: a friend channel that could not construct a peer connection
+  // (e.g. rejoin on launch) is a visible error, not silent non-sync.
+  const [channelError, setChannelError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [received, setReceived] = useState<ReceivedShareInfo[]>([])
   const [scannerOpen, setScannerOpen] = useState(false)
@@ -107,6 +111,16 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
   useEffect(() => {
     void reload()
   }, [reload])
+
+  useEffect(() => {
+    const update = () => {
+      const failed = listFriends().find((f) => friendChannelPeerError(f))
+      setChannelError(failed ? friendChannelPeerError(failed) : null)
+    }
+    update()
+    const t = setInterval(update, 2000)
+    return () => clearInterval(t)
+  }, [])
 
   // A manual-offer link opens the app with the offer in the URL hash
   // (`#lt-manual-offer=<blob>`). Pick it up into the manual-answer
@@ -328,6 +342,11 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
         )}
         {error && (
           <p className="status error" data-testid="friend-error">{error}</p>
+        )}
+        {channelError && (
+          <p className="status error" data-testid="friend-channel-error">
+            {channelError}
+          </p>
         )}
 
         <label className="field-label" htmlFor="friend-name">Your name (shown to friends)</label>

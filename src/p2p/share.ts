@@ -59,6 +59,12 @@ import {
   receivedRecipeRefusal,
   recordReceivedProvenance,
 } from '../friends/provenance'
+import {
+  assertIceServersUsable,
+  clearPeerError,
+  peerErrorFor,
+  recordPeerError,
+} from './peerConnection'
 
 // y-webrtc is lazy-loaded on first joinRoom: it pulls in WebRTC shims that we
 // don't want evaluated at app startup (and it keeps the initial bundle lean).
@@ -399,6 +405,16 @@ export function peerCount(room: string): number {
   return Math.max(0, p.awareness.getStates().size - 1)
 }
 
+/**
+ * The peer-connection error recorded for a share room, if its last
+ * join failed to construct a peer connection (F1). The share UI shows
+ * this instead of "waiting for your friend to join…" forever; a
+ * successful (re)join or leaving the share clears it.
+ */
+export function sharePeerError(room: string): string | null {
+  return peerErrorFor(room)
+}
+
 // In-flight room joins (D4): two concurrent joins for one room must
 // share one provider build, not race past the `providers.get` check
 // and create two providers (the first would leak — leaveShare only
@@ -422,25 +438,38 @@ async function joinRoom(
   const inFlight = joiningRooms.get(room)
   if (inFlight) return inFlight
   const joining = (async () => {
-    const { WebrtcProvider } = await import('y-webrtc')
-    const p = new WebrtcProvider(room, doc, {
-      // Rendezvous list: this share's signaling first, then every hub in
-      // the registry — peers find each other on ANY live hub (Phase 4).
-      signaling: getSignalingUrls(signaling),
-      // Room password: y-webrtc encrypts the room's signaling traffic
-      // with it; peers without the secret cannot join or inject updates.
-      // Omitted entirely for legacy shares (no secret in their payload),
-      // which remain passwordless exactly as before.
-      ...(secret ? { password: secret } : {}),
-      peerOpts: {
-        config: {
-          iceServers: getIceServers(),
+    const iceServers = getIceServers()
+    try {
+      // F1: prove the ICE config constructs before joining. y-webrtc
+      // would otherwise swallow the constructor rejection into a
+      // silent announce loop and the UI would wait forever.
+      assertIceServersUsable(iceServers)
+      const { WebrtcProvider } = await import('y-webrtc')
+      const p = new WebrtcProvider(room, doc, {
+        // Rendezvous list: this share's signaling first, then every hub in
+        // the registry — peers find each other on ANY live hub (Phase 4).
+        signaling: getSignalingUrls(signaling),
+        // Room password: y-webrtc encrypts the room's signaling traffic
+        // with it; peers without the secret cannot join or inject updates.
+        // Omitted entirely for legacy shares (no secret in their payload),
+        // which remain passwordless exactly as before.
+        ...(secret ? { password: secret } : {}),
+        peerOpts: {
+          config: {
+            iceServers,
+          },
         },
-      },
-    })
-    providers.set(room, p)
-    doc.on('update', handleDocUpdate)
-    return p
+      })
+      providers.set(room, p)
+      doc.on('update', handleDocUpdate)
+      clearPeerError(room)
+      return p
+    } catch (e) {
+      // Recorded for the share UI (rejoin-on-launch has no awaiting
+      // caller to show it to), then rethrown for callers that do.
+      recordPeerError(room, e)
+      throw e
+    }
   })()
   joiningRooms.set(room, joining)
   try {
@@ -493,6 +522,7 @@ export function destroyAllShareProviders(): void {
  */
 export function leaveShare(recipeId: string): boolean {
   const room = roomForRecipe(recipeId)
+  clearPeerError(room)
   const p = providers.get(room)
   if (p) {
     try {

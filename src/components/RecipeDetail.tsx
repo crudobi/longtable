@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Recipe, VisibilityTier } from '../types'
-import { peerCount } from '../p2p/share'
+import { peerCount, sharePeerError } from '../p2p/share'
 import { CookMode } from './CookMode'
 
 interface Props {
@@ -56,9 +56,15 @@ export function RecipeDetail({
   // ShareModal. 0 with a room means the share is live but nobody has
   // joined yet — "waiting", not "broken".
   const [peers, setPeers] = useState(0)
+  // F1: a peer connection that could not be constructed is an error
+  // state, not an endless "waiting" state.
+  const [peerError, setPeerError] = useState<string | null>(null)
   useEffect(() => {
     if (!sharedRoom) return
-    const update = () => setPeers(peerCount(sharedRoom))
+    const update = () => {
+      setPeers(peerCount(sharedRoom))
+      setPeerError(sharePeerError(sharedRoom))
+    }
     update()
     const t = setInterval(update, 2000)
     return () => clearInterval(t)
@@ -125,13 +131,18 @@ export function RecipeDetail({
         </p>
       )}
 
-      {sharedRoom && (
-        <p className="muted" data-testid="share-sync-status">
-          {peers === 0
-            ? 'Shared by code — waiting for your friend to join…'
-            : `Shared by code — ${peers} friend${peers === 1 ? '' : 's'} connected`}
-        </p>
-      )}
+      {sharedRoom &&
+        (peerError ? (
+          <p className="status error" data-testid="share-peer-error">
+            Shared by code — {peerError}
+          </p>
+        ) : (
+          <p className="muted" data-testid="share-sync-status">
+            {peers === 0
+              ? 'Shared by code — waiting for your friend to join…'
+              : `Shared by code — ${peers} friend${peers === 1 ? '' : 's'} connected`}
+          </p>
+        ))}
 
       {onSetVisibility && (
         <div className="visibility-control" data-testid="visibility-control">

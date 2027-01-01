@@ -118,7 +118,20 @@ export const LEGACY_HUB_HASHES: LegacyHubHashes = {
   credential: '7d1624db0754b5f6',
 }
 
-/** The built-in hub: Phase 1–3 dev endpoints (emulator view of the dev rig). */
+/**
+ * The built-in hub: Phase 1–3 dev endpoints (emulator view of the dev rig).
+ *
+ * Release builds inject no dev TURN password, so this entry carries a
+ * TURN URL + username with no credential. That shape is kept (rather
+ * than dropping turnUrl/turnUsername when no password is injected) so
+ * dev/proof builds with the password keep their TURN relay and a user
+ * can fill the password in Hubs settings — but it must never reach an
+ * RTCPeerConnection as-is: browsers reject the whole constructor for a
+ * credential-less TURN entry (F1, 2026-12-31 review). getIceServers
+ * is the load-bearing guard: it skips any TURN entry lacking a
+ * username or credential, from any hub, including registries already
+ * persisted by older builds.
+ */
 export const DEFAULT_HUB: HubConfig = {
   id: DEFAULT_HUB_ID,
   name: 'Local dev hub',
@@ -428,6 +441,19 @@ export function removeHub(id: string, kv: KeyValueStore = defaultKv()): void {
  * still relay via any other hub's TURN. Duplicate URLs are dropped —
  * first occurrence wins, so the primary hub's credentials apply to a
  * shared TURN endpoint.
+ *
+ * F1 (2026-12-31 review, Critical): a TURN entry without BOTH a
+ * username and a credential is skipped, never emitted. Browsers throw
+ * InvalidAccessError from the RTCPeerConnection constructor when any
+ * turn:/turns: URL lacks either field, which killed every peer
+ * connection in release builds (the seeded default hub carries a TURN
+ * URL + username and, by design, no credential) and stayed broken
+ * after adding a proper hub until the default hub was removed. The
+ * same poison arrives via any user-added or invite-imported hub with
+ * a TURN URL but a missing username/password, so the guard is here,
+ * for every hub — not only in DEFAULT_HUB. A skipped entry does not
+ * claim its URL in `seen`: a later hub carrying the same TURN endpoint
+ * WITH credentials must still contribute it.
  */
 export function getIceServers(
   hub?: HubConfig,
@@ -443,11 +469,14 @@ export function getIceServers(
       servers.push({ urls: h.stunUrl })
     }
     if (h.turnUrl && !seen.has(h.turnUrl)) {
+      const username = h.turnUsername?.trim()
+      if (!username || !h.turnCredential) continue
       seen.add(h.turnUrl)
-      const turn: RTCIceServer = { urls: h.turnUrl }
-      if (h.turnUsername) turn.username = h.turnUsername
-      if (h.turnCredential) turn.credential = h.turnCredential
-      servers.push(turn)
+      servers.push({
+        urls: h.turnUrl,
+        username,
+        credential: h.turnCredential,
+      })
     }
   }
   return servers

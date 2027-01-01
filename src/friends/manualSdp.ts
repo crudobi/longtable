@@ -82,6 +82,7 @@ import {
   type Hello,
   type RunPairingOptions,
 } from './friends'
+import { assertIceServersUsable } from '../p2p/peerConnection'
 
 /** Blob format version. Bump if the offer/answer JSON shape changes. */
 export const MANUAL_SDP_VERSION = 1
@@ -715,6 +716,9 @@ export async function createManualOffer(
   requireWebrtc()
   await cryptoReady()
   parseFriendInvite(JSON.stringify(invite))
+  // F1: plain-language error when the ICE config cannot construct,
+  // instead of the browser's raw InvalidAccessError.
+  assertIceServersUsable(iceServers)
   const pc = new RTCPeerConnection({ iceServers })
   try {
     const dc = pc.createDataChannel(MANUAL_SDP_DATA_CHANNEL_LABEL, {
@@ -752,6 +756,9 @@ export async function acceptManualOffer(
   requireWebrtc()
   await cryptoReady()
   const { sdp, invite } = decodeManualOffer(offerText)
+  // F1: plain-language error when the ICE config cannot construct,
+  // instead of the browser's raw InvalidAccessError.
+  assertIceServersUsable(iceServers)
   const pc = new RTCPeerConnection({ iceServers })
   const channel = deferred<RTCDataChannel>()
   pc.ondatachannel = (e) => {
