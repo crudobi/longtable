@@ -1,6 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { RecipeSummary } from '../types'
 import { filterSummaries } from '../store/recipes'
+import { peerCount } from '../p2p/share'
+import { platformCopy } from '../platform'
 
 interface Props {
   recipes: RecipeSummary[]
@@ -23,6 +25,18 @@ interface Props {
    * carry a Shared chip next to the visibility chip.
    */
   sharedRecipeIds?: ReadonlySet<string>
+  /**
+   * Recipe id -> P2P room for active shares (U-M3): the card may
+   * only claim "syncing" while a peer is actually connected, so it
+   * polls the live peer count like the detail view does.
+   */
+  sharedRooms?: ReadonlyMap<string, string>
+  /**
+   * Recipe id -> how many friends hold a live encrypted copy
+   * (minor nit, 2026-12-31): a friends-only recipe with nobody
+   * chosen must not claim it is "encrypted for chosen friends".
+   */
+  friendsShareCounts?: ReadonlyMap<string, number>
 }
 
 /**
@@ -30,10 +44,30 @@ interface Props {
  * verbatim — including a Private chip, so the list never leaves the
  * tier to be guessed from the absence of a chip.
  */
-export function visibilityChipText(summary: RecipeSummary): string {
-  if (summary.visibility === 'friends-only') return 'Friends-only — encrypted for chosen friends'
+export function visibilityChipText(
+  summary: RecipeSummary,
+  opts?: { sharedByCode?: boolean; friendsShareCount?: number },
+): string {
+  if (summary.visibility === 'friends-only') {
+    if (opts?.friendsShareCount === 0)
+      return 'Friends-only — no friends chosen yet'
+    if (opts?.friendsShareCount === undefined) return 'Friends-only'
+    return 'Friends-only — encrypted for chosen friends'
+  }
   if (summary.visibility === 'public') return 'Public — published for anyone to find'
+  // U-M3: "Private" alone contradicts an active share-by-code —
+  // anyone with the code can copy the recipe. Name both facts.
+  if (opts?.sharedByCode) return 'Not public — but shared by code'
   return 'Private'
+}
+
+/**
+ * Shared-chip copy (U-M3): "syncing" only while a peer is actually
+ * connected; a share nobody has joined is waiting, and says so.
+ */
+export function sharedChipText(peers: number): string {
+  if (peers <= 0) return 'Shared by code — waiting for a friend to join'
+  return `Shared by code — syncing with ${peers} friend${peers === 1 ? '' : 's'}`
 }
 
 function formatDate(iso: string): string {
@@ -41,7 +75,7 @@ function formatDate(iso: string): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString()
 }
 
-export function RecipeList({ recipes, onOpen, onNew, onJoin, onFriends, onImport, onDiscover, onHubs, onDeveloper, onBackup, sharedRecipeIds }: Props) {
+export function RecipeList({ recipes, onOpen, onNew, onJoin, onFriends, onImport, onDiscover, onHubs, onDeveloper, onBackup, sharedRecipeIds, sharedRooms, friendsShareCounts }: Props) {
   // Int L10 part (b): the list finally has a search — it filters the
   // already-loaded summaries (filterSummaries), so searching costs no
   // extra doc reads. Wave 7 (U-M2): it matches the title AND the
@@ -49,6 +83,20 @@ export function RecipeList({ recipes, onOpen, onNew, onJoin, onFriends, onImport
   // and backfilled at startup), not the title alone.
   const [query, setQuery] = useState('')
   const shown = filterSummaries(recipes, query)
+  // U-M3: live peer counts for shared cards (same 2 s poll as the
+  // detail view), so "syncing" is only claimed with a peer present.
+  const [peerCounts, setPeerCounts] = useState<ReadonlyMap<string, number>>(new Map())
+  useEffect(() => {
+    if (!sharedRooms || sharedRooms.size === 0) return
+    const update = () => {
+      const next = new Map<string, number>()
+      for (const [id, room] of sharedRooms) next.set(id, peerCount(room))
+      setPeerCounts(next)
+    }
+    update()
+    const t = setInterval(update, 2000)
+    return () => clearInterval(t)
+  }, [sharedRooms])
   return (
     <div className="view" data-testid="recipe-list">
       <header className="app-header list-header">
@@ -119,8 +167,7 @@ export function RecipeList({ recipes, onOpen, onNew, onJoin, onFriends, onImport
             added a hub.
           </p>
           <p>
-            <strong>Back up now</strong> — if this phone is lost, your
-            recipes go with it. There is no cloud copy.
+            <strong>Back up now</strong> — {platformCopy().lossWarning}
             {onBackup && (
               <>
                 {' '}
@@ -147,11 +194,14 @@ export function RecipeList({ recipes, onOpen, onNew, onJoin, onFriends, onImport
                 <span className="recipe-card-title">{r.title || 'Untitled'}</span>
                 <span className="recipe-card-meta">{formatDate(r.updatedAt)}</span>
                 <span className="badge recipe-card-chip" data-testid="recipe-visibility-chip">
-                  {visibilityChipText(r)}
+                  {visibilityChipText(r, {
+                    sharedByCode: sharedRecipeIds?.has(r.id) ?? sharedRooms?.has(r.id),
+                    friendsShareCount: friendsShareCounts?.get(r.id),
+                  })}
                 </span>
-                {sharedRecipeIds?.has(r.id) && (
+                {(sharedRecipeIds?.has(r.id) || sharedRooms?.has(r.id)) && (
                   <span className="badge recipe-card-chip" data-testid="recipe-shared-chip">
-                    Shared — syncing with a friend
+                    {sharedChipText(peerCounts.get(r.id) ?? 0)}
                   </span>
                 )}
               </button>

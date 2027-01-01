@@ -46,7 +46,7 @@ export function JoinModal({ onJoined, onClose }: Props) {
           rows={4}
           value={code}
           onChange={(e) => setCode(e.target.value)}
-          placeholder='{"v":1,"room":"longtable-share-…"}'
+          placeholder='{"v":2,"room":"longtable-share-…"}'
           data-testid="join-code"
           aria-label="Share code"
         />

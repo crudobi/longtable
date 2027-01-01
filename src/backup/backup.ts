@@ -128,6 +128,7 @@ import {
 import { INDEX_GUID, getOrCreateDoc, type YjsStore } from '../store/repo'
 import type { Recipe, RecipeInput } from '../types'
 import { isCommonPassword } from './commonPasswords'
+import { localDateStamp } from './lastBackup'
 
 export const BACKUP_FORMAT = 'longtable-backup' as const
 export const BACKUP_VERSION = 1 as const
@@ -963,7 +964,7 @@ export async function collectBackup(
 
 /** Suggested filename for a backup download/share. */
 export function backupFileName(exportedAt: string = new Date().toISOString()): string {
-  return `longtable-backup-${exportedAt.slice(0, 10)}.ltbackup`
+  return `longtable-backup-${localDateStamp(exportedAt)}.ltbackup`
 }
 
 // ---------------------------------------------------------------------------

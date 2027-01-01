@@ -312,6 +312,30 @@ export function getActiveHub(kv: KeyValueStore = defaultKv()): HubConfig {
   return listHubs(kv)[0]
 }
 
+/**
+ * The active hub if the user actually configured one, else null
+ * (U-M5). The seeded built-in hub is a development placeholder
+ * pointing at localhost endpoints; treating it as a configured
+ * discovery/publishing service made Discover fail opaquely against
+ * http://localhost:3210 on a fresh install. A built-in entry whose
+ * endpoints the user edited away from the defaults counts as
+ * configured — they chose those endpoints.
+ */
+export function getUserConfiguredHub(
+  kv: KeyValueStore = defaultKv(),
+): HubConfig | null {
+  const hub = getActiveHub(kv)
+  if (hub.id !== DEFAULT_HUB_ID) return hub
+  if (
+    hub.appviewUrl !== DEFAULT_HUB.appviewUrl ||
+    hub.pdsUrl !== DEFAULT_HUB.pdsUrl ||
+    hub.signalingUrl !== DEFAULT_HUB.signalingUrl
+  ) {
+    return hub
+  }
+  return null
+}
+
 /** Select a hub by id. Purely an endpoint change — no data moves. */
 export function setActiveHub(id: string, kv: KeyValueStore = defaultKv()): HubConfig {
   const reg = loadRegistry(kv)

@@ -372,7 +372,7 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
         ) : (
           <>
             <div className="qr-wrap">
-              <QRCode value={JSON.stringify(invite)} size={200} data-testid="friend-invite-qr" />
+              <QRCode value={JSON.stringify(invite)} size={240} level="L" data-testid="friend-invite-qr" />
             </div>
             <p className="muted">Your friend pastes this code in their Friends panel. Waiting for them…</p>
             <textarea
@@ -422,17 +422,20 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
         )}
 
         <h3>Pair without a hub</h3>
-        <p className="muted">
-          No hub reachable? Pair by hand instead: one device creates an
-          offer, the other answers it, and the two connect directly —
-          the same signed pairing as the invite code, with no server in
-          the path. Treat the offer and answer like the invite code:
-          they carry the pairing secret, so send them only to your friend.
-          Without a hub configured this works on the same Wi-Fi or
-          local network; across networks it needs STUN/TURN from a
-          configured hub. The offer also exposes this device&apos;s IP
-          addresses to whoever receives it.
-        </p>
+        <details className="modal-details">
+          <summary>How pairing without a hub works</summary>
+          <p className="muted">
+            No hub reachable? Pair by hand instead: one device creates an
+            offer, the other answers it, and the two connect directly —
+            the same signed pairing as the invite code, with no server in
+            the path. Treat the offer and answer like the invite code:
+            they carry the pairing secret, so send them only to your friend.
+            Without a hub configured this works on the same Wi-Fi or
+            local network; across networks it needs STUN/TURN from a
+            configured hub. The offer also exposes this device&apos;s IP
+            addresses to whoever receives it.
+          </p>
+        </details>
         {!manualSupported ? (
           <p className="muted" data-testid="manual-unsupported">
             Manual pairing needs WebRTC, which this browser does not provide.
@@ -562,12 +565,15 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
         )}
 
         <h3>Your friends</h3>
-        <p className="muted" data-testid="unfriend-caveat">
-          About unfriending: it stops future updates — recipes you shared
-          are re-keyed, so an ex-friend can't read new versions. Copies a
-          friend has already received stay readable on their device; once a
-          recipe has been delivered, it can't be taken back.
-        </p>
+        <details className="modal-details">
+          <summary>About unfriending</summary>
+          <p className="muted" data-testid="unfriend-caveat">
+            About unfriending: it stops future updates — recipes you shared
+            are re-keyed, so an ex-friend can't read new versions. Copies a
+            friend has already received stay readable on their device; once a
+            recipe has been delivered, it can't be taken back.
+          </p>
+        </details>
         {friends.length === 0 ? (
           <p className="empty" data-testid="friend-empty">
             No friends yet — pair with the invite code above; it takes about
@@ -621,7 +627,7 @@ export function FriendsPanel({ identity, onClose, onOpenRecipe, onChanged }: Pro
 
         <div className="modal-actions">
           <button className="ghost" data-testid="close-friends" onClick={onClose}>
-            Done
+            Close
           </button>
         </div>
       </div>

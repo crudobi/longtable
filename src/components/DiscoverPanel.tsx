@@ -15,7 +15,7 @@ import {
   type PublicRecipe,
   type PublicSearchResult,
 } from '../public/discover'
-import { getActiveHub } from '../hubs/hubs'
+import { getActiveHub, getUserConfiguredHub } from '../hubs/hubs'
 import { friendlyError } from '../friendlyError'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
@@ -156,7 +156,14 @@ export function PublicRecipeView({
  * the author's PDS as blobs and stored as data URLs, like any import).
  */
 export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
-  const [appViewUrl, setAppViewUrl] = useState(() => loadAppViewUrl())
+  // U-M5: with no user-configured hub there is no discovery service
+  // — the field starts empty and the panel says so, instead of
+  // pre-filling the dev placeholder's localhost URL and failing
+  // opaquely. Typing a URL by hand still works.
+  const [configuredHub] = useState(() => getUserConfiguredHub())
+  const [appViewUrl, setAppViewUrl] = useState(() =>
+    configuredHub ? loadAppViewUrl() : '',
+  )
   const [q, setQ] = useState('')
   const [ingredients, setIngredients] = useState('')
   const [results, setResults] = useState<PublicSearchResult[]>([])
@@ -169,11 +176,18 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
   const [saveError, setSaveError] = useState<string | null>(null)
 
   const search = async () => {
+    if (!appViewUrl.trim()) {
+      setError(
+        'No discovery service is configured yet — add a hub first (Hubs on ' +
+          'the main screen), or enter a discovery service URL above.',
+      )
+      return
+    }
     setBusy(true)
     setError(null)
     setSelected(null)
     try {
-      const url = appViewUrl.trim() || loadAppViewUrl()
+      const url = appViewUrl.trim()
       saveAppViewUrl(url)
       const found = await searchAppView(url, {
         q: q.trim() || undefined,
@@ -279,11 +293,19 @@ export function DiscoverPanel({ onClose, onSaveCopy }: DiscoverProps) {
               Public recipes are published by their authors on ATProto.
               Saving a copy imports it into your local recipe box.
             </p>
+            {!configuredHub && !appViewUrl.trim() && (
+              <p className="status" data-testid="discover-not-configured">
+                No discovery service is configured yet. Discover searches
+                the service run by your hub — add a hub first (Hubs on the
+                main screen), or enter a discovery service URL below.
+              </p>
+            )}
             <label className="field-label" htmlFor="appview-url">Discovery service (AppView) URL</label>
             <input
               id="appview-url"
               type="url"
               data-testid="field-appview-url"
+              placeholder="No discovery service configured"
               value={appViewUrl}
               onChange={(e) => setAppViewUrl(e.target.value)}
             />

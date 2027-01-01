@@ -71,6 +71,7 @@ import { DiscoverPanel } from './components/DiscoverPanel'
 import { ImportPanel } from './components/ImportPanel'
 import { BackupPanel } from './components/BackupPanel'
 import { friendlyError } from './friendlyError'
+import { isNativeApp, platformCopy } from './platform'
 import { addStartupNotice, type StartupFailureKind } from './startupNotices'
 import { DEBUG_HOOKS_ENABLED } from './debugHooks'
 import {
@@ -187,6 +188,29 @@ export default function App() {
   // for this session only; it returns next launch while the condition
   // holds) with the Backup panel as the mitigation.
   const [secretsDegraded, setSecretsDegraded] = useState(false)
+  // U-M2: dismissing the secrets banner sticks across reloads (it
+  // used to return every launch with no explanation). The dismissal
+  // is per-device; the banner copy says so.
+  const [secretsBannerDismissed, setSecretsBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('longtable:secrets-degraded-dismissed:v1') === '1'
+    } catch {
+      return false
+    }
+  })
+  const dismissSecretsBanner = () => {
+    setSecretsBannerDismissed(true)
+    try {
+      localStorage.setItem('longtable:secrets-degraded-dismissed:v1', '1')
+    } catch {
+      /* storage unavailable — dismissal holds for this session */
+    }
+  }
+  // U-M2: while cooking, non-critical banners (secrets, backup
+  // nudge, startup notices) are suppressed so they don't bury the
+  // recipe; critical ones (error, corrupt stores, persistence)
+  // still show.
+  const [cooking, setCooking] = useState(false)
   const [friendsOpen, setFriendsOpen] = useState(false)
   const [friendShareId, setFriendShareId] = useState<string | null>(null)
   const [publishSettingsOpen, setPublishSettingsOpen] = useState(false)
@@ -570,7 +594,9 @@ export default function App() {
   const handleDelete = useCallback(
     async (id: string) => {
       const summary = summaries.find((s) => s.id === id)
-      const name = summary?.title || 'this recipe'
+      // U-L2: name the recipe being deleted (the open detail's title
+      // first); an untitled recipe is "Untitled", never "this recipe".
+      const name = summary?.title || currentRef.current?.title || 'Untitled'
       setPendingConfirm({
         title: `Delete "${name}"?`,
         message: `This cannot be undone. ${TOMBSTONE_NOTICE}`,
@@ -653,6 +679,13 @@ export default function App() {
           return
         }
         if (e instanceof VisibilitySessionError) {
+          // Minor nit (2026-12-31): refusing signed-out used to open
+          // Publishing with no explanation. Say what happened and
+          // that the tier did not change.
+          setError(
+            'That recipe was not made public — sign in to a publishing ' +
+              'account first, then try again. Its visibility is unchanged.',
+          )
           setPublishSettingsOpen(true)
           return
         }
@@ -669,7 +702,7 @@ export default function App() {
       // plain words. Private and friends-only stay one tap, and leaving
       // public (which only removes exposure) stays one tap too.
       if (tier === 'public' && recipe.visibility !== 'public') {
-        const name = recipe.title || 'this recipe'
+        const name = recipe.title || 'Untitled'
         // L-NEW-10: the going-public confirm says so BEFORE the flip
         // when friends shares are live — the old flow only told the
         // user afterwards, in a banner that clears on the next action.
@@ -1017,6 +1050,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [summaries],
   )
+  const sharedRooms = useMemo(
+    () => new Map(loadShares().map((s) => [s.recipeId, s.room])),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [summaries],
+  )
+  const friendsShareCounts = useMemo(
+    () =>
+      new Map(
+        summaries.map((s) => [s.id, (getRecipeKey(s.id)?.friends ?? []).length]),
+      ),
+    [summaries],
+  )
   const dismissBackupNudge = (kind: BackupNudgeKind) => {
     setNudgeDismissals(dismissNudge(kind, lastBackup?.at ?? null))
   }
@@ -1069,8 +1114,10 @@ export default function App() {
           </p>
           <p>
             If you have no backup, the only way forward is outside the
-            app: clear this app's data in Android Settings, or uninstall
-            and reinstall the app. That gives this device a fresh
+            app: {isNativeApp()
+              ? "clear this app's data in Android Settings, or uninstall and reinstall the app"
+              : "clear this site's data in your browser settings"}
+            . That gives this device a fresh
             identity — your old friends will see a stranger, and old
             shared recipes can no longer be opened. Only do this when
             you accept losing the old identity for good.
@@ -1102,7 +1149,7 @@ export default function App() {
         message={[error, ...startupNotices].filter(Boolean).join(' ')}
       />
       {error && <p className="status error">{error}</p>}
-      {startupNotices.length > 0 && (
+      {!cooking && startupNotices.length > 0 && (
         <div className="status" data-testid="startup-notices">
           <strong>Something didn’t finish at startup.</strong>{' '}
           The cookbook itself is fine — but:
@@ -1122,13 +1169,10 @@ export default function App() {
           </div>
         </div>
       )}
-      {secretsDegraded && (
+      {secretsDegraded && !secretsBannerDismissed && !cooking && (
         <div className="status error" data-testid="secrets-degraded-banner">
-          <strong>Your secrets are stored as plain text on this device.</strong>{' '}
-          Your device's secure storage isn't available, so your identity key,
-          vault, and pair secrets sit in plain storage instead of the Android
-          Keystore. Make an encrypted backup now, so a lost phone doesn't lose
-          them for good.
+          <strong>Your secrets are stored as plain text on {platformCopy().device}.</strong>{' '}
+          {platformCopy().plainSecretsWarning}
           <div className="modal-actions">
             <button
               className="primary"
@@ -1140,9 +1184,9 @@ export default function App() {
             <button
               className="ghost"
               data-testid="dismiss-secrets-degraded"
-              onClick={() => setSecretsDegraded(false)}
+              onClick={dismissSecretsBanner}
             >
-              Dismiss
+              Dismiss (won’t show again on {platformCopy().device})
             </button>
           </div>
         </div>
@@ -1197,7 +1241,7 @@ export default function App() {
           </div>
         </div>
       )}
-      {nudge && (
+      {nudge && !cooking && (
         <div className="status" data-testid="backup-nudge">
           <strong>
             {nudge === 'first' && 'You have your first recipe — back it up now.'}
@@ -1209,7 +1253,7 @@ export default function App() {
           </strong>{' '}
           {nudge === 'changed'
             ? 'Back up again so the new ones are safe too.'
-            : 'If this phone is lost, your recipes go with it — there is no cloud copy.'}
+            : platformCopy().lossWarning}
           <div className="modal-actions">
             <button
               className="primary"
@@ -1241,6 +1285,8 @@ export default function App() {
           onBackup={identity ? () => setBackupOpen(true) : undefined}
           onDeveloper={() => setDeveloperOpen(true)}
           sharedRecipeIds={sharedRecipeIds}
+          sharedRooms={sharedRooms}
+          friendsShareCounts={friendsShareCounts}
         />
       )}
       {view.name === 'detail' && current && (
@@ -1255,12 +1301,14 @@ export default function App() {
           onOpenPublishSettings={() => setPublishSettingsOpen(true)}
           friendsShareCount={(getRecipeKey(view.id)?.friends ?? []).length}
           sharedRoom={getShare(view.id)?.room}
+          onCookingChange={setCooking}
         />
       )}
       {view.name === 'new' && (
         <RecipeForm
           initial={emptyInput}
           heading="New recipe"
+          showUrlImport
           onSave={handleCreate}
           onCancel={() => setView({ name: 'list' })}
         />
@@ -1280,6 +1328,7 @@ export default function App() {
             author: current.author,
           }}
           heading="Edit recipe"
+          showUrlImport={false}
           onSave={(input) => handleUpdate(view.id, input)}
           onCancel={() => void openDetail(view.id)}
         />
@@ -1342,7 +1391,7 @@ export default function App() {
       {friendShareId && identity && (
         <FriendShareModal
           recipeId={friendShareId}
-          recipeTitle={summaries.find((r) => r.id === friendShareId)?.title ?? 'recipe'}
+          recipeTitle={summaries.find((r) => r.id === friendShareId)?.title || 'Untitled'}
           identity={identity}
           onClose={() => setFriendShareId(null)}
           onDone={() => {

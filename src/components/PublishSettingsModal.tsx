@@ -9,6 +9,8 @@ import {
   type AtprotoSession,
 } from '../public/atproto'
 import { friendlyError } from '../friendlyError'
+import { pubkeyRkeyForDeviceDid } from '../public/publish'
+import { getUserConfiguredHub } from '../hubs/hubs'
 import { backdropClickProps, useModalBehavior } from './modalShell'
 
 interface Props {
@@ -28,7 +30,11 @@ function shortDid(did: string): string {
  */
 export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Props) {
   const [session, setSession] = useState<AtprotoSession | null>(() => loadSession())
-  const [pdsUrl, setPdsUrl] = useState(() => loadSession()?.pdsUrl ?? '')
+  // Minor nit (2026-12-31): prefill the PDS URL from the active
+  // user-configured hub, like Discover prefills its AppView URL.
+  const [pdsUrl, setPdsUrl] = useState(
+    () => loadSession()?.pdsUrl ?? getUserConfiguredHub()?.pdsUrl ?? '',
+  )
   const [handle, setHandle] = useState(() => loadSession()?.handle ?? '')
   const [password, setPassword] = useState('')
   const [binding, setBinding] = useState<string>('unknown')
@@ -45,7 +51,14 @@ export function PublishSettingsModal({ identity, onClose, onSessionChanged }: Pr
       }
       try {
         const client = new AtprotoClient(sess.pdsUrl)
-        const rec = await client.getRecord(sess.did, PUBKEY_COLLECTION, 'self')
+        // F3: publish writes the binding at the per-device rkey
+        // (dev-…, H-N1), not 'self' — checking 'self' always said
+        // "not bound yet". Check this device's rkey first; fall back
+        // to the legacy 'self' record for pre-H-N1 bindings.
+        const rkey = await pubkeyRkeyForDeviceDid(identity.did)
+        const rec =
+          (await client.getRecord(sess.did, PUBKEY_COLLECTION, rkey)) ??
+          (await client.getRecord(sess.did, PUBKEY_COLLECTION, 'self'))
         if (!rec) setBinding('not bound yet — created automatically on first publish')
         else if (rec.value.deviceDid === identity.did) setBinding('bound to this device')
         else setBinding('bound to a different device — re-bound on next publish')

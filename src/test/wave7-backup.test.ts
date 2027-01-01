@@ -110,12 +110,12 @@ describe('list chips + empty state (U-H2, U-L2, U-H1)', () => {
     )
     expect(chips).toEqual([
       'Private',
-      'Friends-only — encrypted for chosen friends',
+      'Friends-only',
       'Public — published for anyone to find',
     ])
     const shared = container.querySelectorAll('[data-testid="recipe-shared-chip"]')
     expect(shared.length).toBe(1)
-    expect(shared[0]?.textContent).toBe('Shared — syncing with a friend')
+    expect(shared[0]?.textContent).toBe('Shared by code — waiting for a friend to join')
   })
 
   it('empty state qualifies Discover and nudges the first backup', async () => {
@@ -136,7 +136,8 @@ describe('list chips + empty state (U-H2, U-L2, U-H1)', () => {
     })
     const empty = container.querySelector('[data-testid="cookbook-empty"]')
     expect(empty?.textContent).toContain('Discover finds public recipes once you')
-    expect(empty?.textContent).toContain('Back up now — if this phone is lost')
+    expect(empty?.textContent).toContain('Back up now')
+    expect(empty?.textContent).not.toContain('phone is lost')
     await act(async () => {
       ;(container.querySelector('[data-testid="empty-backup-now"]') as HTMLButtonElement).click()
     })

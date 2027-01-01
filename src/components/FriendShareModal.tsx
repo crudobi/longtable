@@ -67,6 +67,7 @@ export function FriendShareModal({ recipeId, recipeTitle, identity, onClose, onD
         {friends.length === 0 ? (
           <p className="empty" data-testid="friend-share-empty">
             You have no friends yet — add one from the Friends panel first.
+            Until a friend is chosen, nobody else can read this recipe.
           </p>
         ) : (
           <ul className="friend-list">
