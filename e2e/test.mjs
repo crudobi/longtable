@@ -389,14 +389,38 @@ async function main() {
   await step('friends panel states the unfriend caveat plainly', async () => {
     await (await el('[data-testid="friends-open"]')).click();
     await el('[data-testid="friends-panel"]');
-    const caveat = await el('[data-testid="unfriend-caveat"]');
-    const t = await caveat.getText();
-    assert(t.includes('stay readable'), 'caveat does not say delivered copies stay readable');
-    assert(t.includes("can't read new versions"), 'caveat does not state forward-only revocation');
-    await (await el('[data-testid="close-friends"]')).click();
-    const panel = await $d('[data-testid="friends-panel"]');
-    await panel.waitForExist({ reverse: true, timeout: 10000 });
-    return 'caveat visible without starting an unfriend';
+    try {
+      // U-M6: the caveat lives in a collapsed <details> ("About
+      // unfriending") so the panel leads with pairing, not prose.
+      // Expand it the way a user does, then assert the caveat is
+      // actually visible with its full wording — a DOM-presence
+      // check would pass even if the summary never opened.
+      const summary = await el('//summary[contains(., "About unfriending")]');
+      await summary.scrollIntoView();
+      await summary.click();
+      const caveat = await el('[data-testid="unfriend-caveat"]');
+      await caveat.waitForDisplayed({ timeout: 10000 });
+      const t = await caveat.getText();
+      assert(t.includes('stay readable'), 'caveat does not say delivered copies stay readable');
+      assert(t.includes("can't read new versions"), 'caveat does not state forward-only revocation');
+    } finally {
+      // Always leave the panel closed: a failed caveat assert used
+      // to leave the modal covering the header, cascading into the
+      // import/developer steps as click-intercepted failures that
+      // masked the one real failure. Cleanup failure must not mask
+      // the assert either, hence the DOM-click fallback + catch.
+      try {
+        await (await el('[data-testid="close-friends"]')).click();
+      } catch {
+        await driver.executeScript(
+          'document.querySelector(\'[data-testid="close-friends"]\')?.click();',
+          []
+        ).catch(() => {});
+      }
+      const panel = await $d('[data-testid="friends-panel"]');
+      await panel.waitForExist({ reverse: true, timeout: 10000 }).catch(() => {});
+    }
+    return 'caveat visible after expanding "About unfriending", without starting an unfriend';
   });
 
   await step('import panel: JSON importer adds a recipe to the cookbook', async () => {
