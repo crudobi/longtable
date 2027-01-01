@@ -122,7 +122,8 @@ export default defineConfig({
   ],
   test: {
     environment: 'node',
-    // signaling/server.test.mjs and hub/web-server.test.mjs are node:test
+    // signaling/server.test.mjs, hub/*.test.mjs and
+    // services/atproto-testnet/plc-check.test.mjs are node:test
     // suites (run with `node --test ...`); vitest's default collection
     // picks up *.test.mjs and reports them as failed suites ("No test
     // suite found"), so exclude them here. The files and their
@@ -131,6 +132,9 @@ export default defineConfig({
       ...configDefaults.exclude,
       'signaling/server.test.mjs',
       'hub/web-server.test.mjs',
+      'hub/turn-config.test.mjs',
+      'hub/check-staged-deps.test.mjs',
+      'services/atproto-testnet/plc-check.test.mjs',
     ],
   },
 })

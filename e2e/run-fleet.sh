@@ -348,10 +348,20 @@ ensure_turn() {
     printf 'no-stdout-log\n'
     # M17: the test-rig TURN relay had ZERO denied-peer-ip lines — the
     # same open-relay shape the shipped hub hardening (M11) closed.
-    # Same ranges as hub/hub.mjs DENIED_PEER_RANGES, plus the M10
+    # Same ranges as the hub's deniedPeerRanges (hub/turn-config.mjs)
+    # WITH the emulator-subnet carve-out enabled, plus the M10
     # quotas/caps, so the rig cannot relay toward the LAN either.
+    # L4/M1 (2026-12-31 review): this rig is the one place the
+    # carve-out belongs — emulator-to-emulator relay is its purpose.
+    # The shipped hub now defaults the carve-out OFF
+    # (turn.allowEmulatorSubnet) and only a rig hub config enables
+    # it; this fleet coturn is rig-only by construction, so the
+    # 10/8 split is written directly here. The comment previously
+    # claimed "same ranges as hub" while denying all of 10/8 — the
+    # rig relay could not proxy emulator-to-emulator at all.
     printf 'denied-peer-ip=0.0.0.0-0.255.255.255\n'
-    printf 'denied-peer-ip=10.0.0.0-10.255.255.255\n'
+    printf 'denied-peer-ip=10.0.0.0-10.0.1.255\n'
+    printf 'denied-peer-ip=10.0.3.0-10.255.255.255\n'
     printf 'denied-peer-ip=100.64.0.0-100.127.255.255\n'
     printf 'denied-peer-ip=127.0.0.0-127.255.255.255\n'
     printf 'denied-peer-ip=169.254.0.0-169.254.255.255\n'
@@ -407,6 +417,11 @@ ensure_testnet() {
   fi
   # Seed (idempotent within a testnet lifetime; mandatory after a
   # restart because the PLC is in-memory and DIDs are re-minted).
+  # seed.mjs also verifies the PLC actually knows the seeded DIDs:
+  # a persistent pds-data dir with a wiped in-memory PLC otherwise
+  # seeds "successfully" (login works) while the AppView indexes
+  # nothing and proof-public fails opaquely (Wave 1 CI incident,
+  # 2026-12-31). Divergence now fails HERE, naming the remedy.
   say "testnet: seeding proof accounts"
   (cd "$TESTNET_DIR" && npm run seed --silent) || { say "ERROR: testnet seed failed" >&2; return 1; }
   [ -f "$ACCOUNTS_FILE" ] || { say "ERROR: seed did not write $ACCOUNTS_FILE" >&2; return 1; }
